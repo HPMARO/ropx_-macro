@@ -166,6 +166,20 @@ def client_rect(hwnd):
     return {'left': origin.x, 'top': origin.y, 'width': rect.right, 'height': rect.bottom}
 
 
+def union_rect(rects):
+    """Tight bounding box covering all target window rects for a single screen grab."""
+    valid = [r for r in rects if r and 'left' in r and 'top' in r and 'width' in r and 'height' in r]
+    if not valid:
+        return None
+    left = min(r['left'] for r in valid)
+    top = min(r['top'] for r in valid)
+    right = max(r['left'] + r['width'] for r in valid)
+    bottom = max(r['top'] + r['height'] for r in valid)
+    if right <= left or bottom <= top:
+        return None
+    return {'left': left, 'top': top, 'width': right - left, 'height': bottom - top}
+
+
 def key_down(vk):
     return os.name == 'nt' and bool(user.GetAsyncKeyState(vk) & 0x8000)
 
@@ -259,6 +273,18 @@ class Input:
             self.held.discard(0x57)
         return True
 
+    def _move_client(self, hwnd, x, y):
+        if not foreground(hwnd):
+            return False
+        rect = client_rect(hwnd)
+        cx = rect['left'] + max(0, min(rect['width'] - 1, round(x)))
+        cy = rect['top'] + max(0, min(rect['height'] - 1, round(y)))
+        if not user.SetCursorPos(cx, cy):
+            raise RuntimeError('마우스 위치를 설정하지 못했습니다.')
+        if not foreground(hwnd):
+            return False
+        return True
+
     def _center(self, hwnd):
         if not foreground(hwnd):
             return False
@@ -278,4 +304,33 @@ class Input:
             pass
         finally:
             self._mouse(0x0004)
+        return True
+
+    def cast_z(self, hwnd, stop=None, target_point=None, aim_cursor=False, hold_seconds=.03):
+        """Foreground-only Z skill press (VK_Z=0x5A) with guaranteed key release."""
+        if not foreground(hwnd):
+            return False
+        if aim_cursor and target_point is not None:
+            if not self._move_client(hwnd, target_point[0], target_point[1]):
+                return False
+        else:
+            if not self._center(hwnd):
+                return False
+        if key_down(0x78) or (stop is not None and stop.is_set()) or not foreground(hwnd):
+            return False
+        self._key(0x5A)
+        self.held.add(0x5A)
+        try:
+            if hold_seconds > 0:
+                deadline = time.monotonic() + hold_seconds
+                while time.monotonic() < deadline:
+                    if key_down(0x78) or not foreground(hwnd):
+                        break
+                    if stop is not None and stop.wait(.01):
+                        break
+                    if stop is None:
+                        time.sleep(.01)
+        finally:
+            self._key(0x5A, True)
+            self.held.discard(0x5A)
         return True

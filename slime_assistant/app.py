@@ -137,6 +137,18 @@ class App:
         self.scan = tk.BooleanVar(value=False)
         self.right_aim = tk.BooleanVar(value=False)
         self.camera_mode = tk.StringVar(value='1인칭 (권장)')
+        # 8~9 account Z one-shot & fast pipeline controls (all unverified defaults)
+        self.use_z_skill = tk.BooleanVar(value=False)
+        self.z_cooldown = tk.DoubleVar(value=5.0)
+        self.z_range = tk.DoubleVar(value=.06)
+        self.z_aim_label = tk.StringVar(value='정면/중앙 조준')
+        self.fast_pipeline = tk.BooleanVar(value=False)
+        self.detector_label = tk.StringVar(value='정밀 템플릿')
+        self.focus_delay = tk.DoubleVar(value=.12)
+        self.confirm_frames = tk.IntVar(value=3)
+        self.turn_budget = tk.DoubleVar(value=.50)
+        self.walk_seconds = tk.DoubleVar(value=.10)
+        self.z_counts = {}
         self.status = tk.StringVar(value='정지 — 창 선택 → 기준 이미지 등록 → 감지 전용으로 확인')
         self.detail = tk.StringVar(value='슬라임 종류마다 근거리·중거리 이미지를 여러 장 등록하면 인식에 도움이 됩니다.')
         self.build_ui()
@@ -185,13 +197,37 @@ class App:
         ttk.Combobox(row, textvariable=self.mode, values=['감지 전용 (입력 없음)', '사냥 모드 (실제 입력)'],
                      state='readonly', width=24).pack(side='left')
         for title, variable, start, end, increment in [
-            ('인식 기준', self.threshold, .60, .99, .01), ('감시 간격', self.poll_interval, .1, 3, .05),
+            ('인식 기준', self.threshold, .60, .99, .01), ('감시 간격', self.poll_interval, .02, 3, .02),
             ('근접 높이비', self.near, .03, .5, .01), ('시점 감도', self.gain, .02, .8, .02),
             ('공격 간격', self.interval, .2, 3, .05)]:
             ttk.Label(row, text=title).pack(side='left', padx=(10, 3))
             ttk.Spinbox(row, textvariable=variable, from_=start, to=end, increment=increment, width=5).pack(side='left')
         row = ttk.Frame(controls)
-        row.pack(fill='x', pady=(8, 0))
+        row.pack(fill='x', pady=(6, 0))
+        ttk.Checkbutton(row, text='Z 스킬 자동 사용 (미검증)', variable=self.use_z_skill).pack(side='left')
+        for title, variable, start, end, increment in [
+            ('Z 쿨(초)', self.z_cooldown, 1.0, 30.0, .5), ('Z 높이비', self.z_range, .02, .4, .01)]:
+            ttk.Label(row, text=title).pack(side='left', padx=(8, 3))
+            ttk.Spinbox(row, textvariable=variable, from_=start, to=end, increment=increment, width=5).pack(side='left')
+        ttk.Label(row, text='Z 조준').pack(side='left', padx=(8, 3))
+        ttk.Combobox(row, textvariable=self.z_aim_label,
+                     values=['정면/중앙 조준', '마우스 커서 조준', '자동 타겟 (즉시 Z)'],
+                     state='readonly', width=16).pack(side='left')
+        ttk.Label(row, text='탐지 방식').pack(side='left', padx=(8, 3))
+        ttk.Combobox(row, textvariable=self.detector_label,
+                     values=['정밀 템플릿', '고속 템플릿 (권장)', '초고속 색상+블롭 (실험)'],
+                     state='readonly', width=19).pack(side='left')
+        row = ttk.Frame(controls)
+        row.pack(fill='x', pady=(6, 0))
+        ttk.Checkbutton(row, text='8~9창 고속 파이프라인 (1회 캡처+우선순위)', variable=self.fast_pipeline).pack(side='left')
+        for title, variable, start, end, increment in [
+            ('턴 상한', self.turn_budget, .15, 2.5, .05), ('전진(초)', self.walk_seconds, .05, .8, .05),
+            ('전환 대기', self.focus_delay, .01, .3, .01), ('확인 수', self.confirm_frames, 1, 5, 1)]:
+            ttk.Label(row, text=title).pack(side='left', padx=(8, 3))
+            ttk.Spinbox(row, textvariable=variable, from_=start, to=end, increment=increment, width=4).pack(side='left')
+        ttk.Button(row, text='8~9창 Z 고속 프리셋', command=self.apply_fast_z_preset).pack(side='right')
+        row = ttk.Frame(controls)
+        row.pack(fill='x', pady=(6, 0))
         ttk.Checkbutton(row, text='몹 추적·접근 W', variable=self.approach).pack(side='left')
         ttk.Checkbutton(row, text='미감지 시 회전 탐색 (실험)', variable=self.scan).pack(side='left', padx=8)
         camera = ttk.Combobox(row, textvariable=self.camera_mode,
@@ -411,6 +447,41 @@ class App:
         self.load_templates()
         self.log('선택한 기준을 archived-templates 폴더로 이동했습니다.')
 
+    def z_aim_mode(self):
+        label = self.z_aim_label.get()
+        if label.startswith('마우스'):
+            return 'cursor'
+        if label.startswith('자동'):
+            return 'auto'
+        return 'center'
+
+    def detector_mode(self):
+        label = self.detector_label.get()
+        if label.startswith('초고속'):
+            return 'color_blob'
+        if label.startswith('고속'):
+            return 'fast_template'
+        return 'template'
+
+    def apply_fast_z_preset(self):
+        if self.running:
+            return
+        self.use_z_skill.set(True)
+        self.z_cooldown.set(5.0)
+        self.z_range.set(.06)
+        self.fast_pipeline.set(True)
+        self.detector_label.set('고속 템플릿 (권장)')
+        self.poll_interval.set(.04)
+        self.focus_delay.set(.04)
+        self.confirm_frames.set(2)
+        self.turn_budget.set(.50)
+        self.walk_seconds.set(.25)
+        self.approach.set(True)
+        self.scan.set(True)
+        self.save_settings()
+        self.log('8~9창 Z 고속 프리셋 적용 완료 (실게임 미검증 임시값 — Z 조준 방식·감도·전환 대기를 게임에서 보정하세요).')
+        self.status.set('8~9창 Z 고속 프리셋 적용됨 — 먼저 감지 전용으로 인식 속도를 확인하세요')
+
     def checked_options(self):
         targets = tuple(w for key, w in self.windows.items() if key in self.checked)
         if not targets:
@@ -419,12 +490,24 @@ class App:
             raise ValueError('슬라임 기준 이미지를 한 장 이상 등록하세요.')
         threshold, poll_interval, near, gain, interval = (float(v.get()) for v in
                                                    (self.threshold, self.poll_interval, self.near, self.gain, self.interval))
-        if not (.6 <= threshold <= .99 and .1 <= poll_interval <= 3 and .03 <= near <= .5
-                and .02 <= gain <= .8 and .2 <= interval <= 3):
+        z_cooldown, z_range, focus_delay, turn_budget, walk_seconds = (
+            float(v.get()) for v in (self.z_cooldown, self.z_range, self.focus_delay, self.turn_budget, self.walk_seconds)
+        )
+        confirm_frames = int(self.confirm_frames.get())
+        if not (.6 <= threshold <= .99 and .02 <= poll_interval <= 3 and .03 <= near <= .5
+                and .02 <= gain <= .8 and .2 <= interval <= 3
+                and 1.0 <= z_cooldown <= 30.0 and .02 <= z_range <= .4
+                and .0 <= focus_delay <= .5 and .15 <= turn_budget <= 2.5
+                and .05 <= walk_seconds <= .8 and 1 <= confirm_frames <= 5):
             raise ValueError('설정값이 허용 범위를 벗어났습니다.')
         return Options(targets, tuple(self.templates), self.roi, threshold,
                        self.mode.get().startswith('사냥'), poll_interval, self.approach.get(), self.scan.get(),
-                       self.right_aim.get(), near, gain, interval, self.auto_recover.get())
+                       self.right_aim.get(), near, gain, interval, self.auto_recover.get(),
+                       use_z_skill=self.use_z_skill.get(), z_cooldown=z_cooldown, z_range_ratio=z_range,
+                       z_aim_mode=self.z_aim_mode(), fast_pipeline=self.fast_pipeline.get(),
+                       focus_delay=focus_delay, confirm_frames=confirm_frames,
+                       turn_budget=turn_budget, walk_seconds=walk_seconds,
+                       detector_mode=self.detector_mode())
 
     def toggle(self):
         if self.running:
@@ -438,9 +521,11 @@ class App:
             messagebox.showwarning('시작 전 확인', str(exc))
             return
         self.save_settings()
+        self.z_counts = {w.hwnd: 0 for w in options.targets}
         self.running = True
         self.status.set('2초 후 시작 — F9 정지 / 게임에서 무기를 미리 장착하세요')
-        self.log(f'시작 예약: {len(options.targets)}개 창 / {"사냥" if options.hunting else "감지 전용"}')
+        self.log(f'시작 예약: {len(options.targets)}개 창 / {"사냥" if options.hunting else "감지 전용"} / '
+                 f'{"고속 Z 파이프라인" if options.fast_pipeline else "순차 순회"} / Z={options.use_z_skill}')
         self.start_after_id = self.root.after(2000, lambda: self.begin(options))
 
     def begin(self, options):
@@ -476,11 +561,14 @@ class App:
             return
         frame = self.last_frame.copy()
         try:
-            detections = Detector(self.templates).detect(frame, self.roi, float(self.threshold.get()))
+            mode = self.detector_mode()
+            t0 = time.monotonic()
+            detections = Detector(self.templates, mode=mode).detect(frame, self.roi, float(self.threshold.get()))
+            elapsed_ms = (time.monotonic() - t0) * 1000
             target, _ = Tracker().update(detections, frame.shape)
             self.show_frame(preview(frame, detections, target, self.roi))
-            self.detail.set(f'사진 시험: {len(detections)}개 감지. 노란 박스=우선 표적, 녹색=후보. 실제 게임 입력 없음.')
-            self.log(f'사진 인식 시험: 후보 {len(detections)}개')
+            self.detail.set(f'사진 시험({self.detector_label.get()}, {elapsed_ms:.1f}ms): {len(detections)}개 감지. 노란 박스=우선 표적, 녹색=후보. 실제 게임 입력 없음.')
+            self.log(f'사진 인식 시험({mode}): 후보 {len(detections)}개 / {elapsed_ms:.1f}ms')
         except Exception as exc:
             messagebox.showerror('인식 오류', str(exc))
 
@@ -499,7 +587,12 @@ class App:
                 'chase_enabled': self.approach.get(), 'auto_recover': self.auto_recover.get(),
                 'scan': self.scan.get(), 'right_aim': self.right_aim.get(),
                 'camera_mode': 'third_person' if self.right_aim.get() else 'first_person',
-                'minimize_monitor': self.minimize_monitor.get()}
+                'minimize_monitor': self.minimize_monitor.get(),
+                'use_z_skill': self.use_z_skill.get(), 'z_cooldown': float(self.z_cooldown.get()),
+                'z_range': float(self.z_range.get()), 'z_aim_mode': self.z_aim_mode(),
+                'fast_pipeline': self.fast_pipeline.get(), 'detector_mode': self.detector_mode(),
+                'focus_delay': float(self.focus_delay.get()), 'confirm_frames': int(self.confirm_frames.get()),
+                'turn_budget': float(self.turn_budget.get()), 'walk_seconds': float(self.walk_seconds.get())}
 
     def save_settings(self):
         try:
@@ -520,15 +613,26 @@ class App:
             if len(roi) == 4 and 0 <= roi[0] < roi[2] <= 1 and 0 <= roi[1] < roi[3] <= 1:
                 self.roi = tuple(roi)
             for key, variable in [('threshold', self.threshold), ('poll_interval', self.poll_interval), ('near', self.near),
-                                  ('gain', self.gain), ('interval', self.interval)]:
+                                  ('gain', self.gain), ('interval', self.interval),
+                                  ('z_cooldown', self.z_cooldown), ('z_range', self.z_range),
+                                  ('focus_delay', self.focus_delay), ('turn_budget', self.turn_budget),
+                                  ('walk_seconds', self.walk_seconds)]:
                 value = data.get(key)
                 if isinstance(value, (float, int)):
                     variable.set(value)
+            if isinstance(data.get('confirm_frames'), int) and 1 <= data['confirm_frames'] <= 5:
+                self.confirm_frames.set(data['confirm_frames'])
             for key, variable in [('chase_enabled', self.approach), ('auto_recover', self.auto_recover),
-                                  ('scan', self.scan),
-                                  ('minimize_monitor', self.minimize_monitor)]:
+                                  ('scan', self.scan), ('minimize_monitor', self.minimize_monitor),
+                                  ('use_z_skill', self.use_z_skill), ('fast_pipeline', self.fast_pipeline)]:
                 if isinstance(data.get(key), bool):
                     variable.set(data[key])
+            z_map = {'center': '정면/중앙 조준', 'cursor': '마우스 커서 조준', 'auto': '자동 타겟 (즉시 Z)'}
+            if data.get('z_aim_mode') in z_map:
+                self.z_aim_label.set(z_map[data['z_aim_mode']])
+            d_map = {'template': '정밀 템플릿', 'fast_template': '고속 템플릿 (권장)', 'color_blob': '초고속 색상+블롭 (실험)'}
+            if data.get('detector_mode') in d_map:
+                self.detector_label.set(d_map[data['detector_mode']])
             # Older versions enabled right-click by default. A missing explicit
             # camera profile now migrates to the requested first-person default.
             self.camera_mode.set('3인칭 (우클릭 회전)' if data.get('camera_mode') == 'third_person' else '1인칭 (권장)')
@@ -563,6 +667,8 @@ class App:
                 key = str(window.hwnd)
                 if self.table.exists(key):
                     self.table.set(key, 'state', state)
+            elif kind == 'z_counts':
+                self.z_counts = dict(data)
             elif kind == 'stopped':
                 self.running = False
                 self.status.set('정지 — F8로 다시 시작')
@@ -571,10 +677,13 @@ class App:
             w, frame, status, counts, age = self.engine.frames.get_nowait()
             # Keep the raw capture separate from annotations for future cropping.
             self.show_frame(frame)
-            attacks = ' / '.join(f'{self.aliases.get(str(k), str(k))}: {v}회' for k, v in counts.items())
+            attacks = ' / '.join(
+                f'{self.aliases.get(str(k), str(k))}: 평타 {v}·Z {self.z_counts.get(k, 0)}'
+                for k, v in counts.items()
+            )
             if self.running:
                 self.status.set(status)
-            self.detail.set(f'{status} | 공격 입력: {attacks} (처치 수가 아님)')
+            self.detail.set(f'{status} | 입력 횟수: {attacks} (실제 처치 수가 아님)')
         except queue.Empty:
             pass
         self.root.after(100, self.pump)

@@ -35,6 +35,19 @@ class Template:
             raise ValueError("단색에 가까운 이미지입니다. 슬라임 전체 윤곽을 포함해 주세요.")
         if max(self.image.shape[:2]) > 500:
             raise ValueError("기준 이미지가 너무 큽니다. 슬라임 부분만 작게 잘라 주세요.")
+        # Precompute HSV histogram and rough HSV bounds once per template so 8~9 windows
+        # do not recompute them inside every detection loop.
+        hsv = cv2.cvtColor(self.image, cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [18, 8], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
+        self.hsv_hist = hist
+        pixels = hsv.reshape(-1, 3)
+        saturated = pixels[(pixels[:, 1] >= 40) & (pixels[:, 2] >= 35)]
+        sample = saturated if len(saturated) >= 24 else pixels
+        q_low = np.percentile(sample, 10, axis=0)
+        q_high = np.percentile(sample, 90, axis=0)
+        self.hsv_lower = np.array([max(0, int(q_low[0]) - 12), max(30, int(q_low[1]) - 35), max(30, int(q_low[2]) - 40)], np.uint8)
+        self.hsv_upper = np.array([min(179, int(q_high[0]) + 12), min(255, int(q_high[1]) + 35), min(255, int(q_high[2]) + 40)], np.uint8)
 
     @classmethod
     def load(cls, path: Path):
@@ -59,28 +72,101 @@ def iou(a: Detection, b: Detection):
     return intersection / max(1, a.w * a.h + b.w * b.h - intersection)
 
 
-class Detector:
-    """Multi-scale template matching; no process memory or game API access."""
+def slice_window(desktop_frame, desktop_rect, window_rect):
+    """Slice a single client window from a single whole-screen capture."""
+    x1 = window_rect['left'] - desktop_rect['left']
+    y1 = window_rect['top'] - desktop_rect['top']
+    x2 = x1 + window_rect['width']
+    y2 = y1 + window_rect['height']
+    h, w = desktop_frame.shape[:2]
+    if x1 < 0 or y1 < 0 or x2 > w or y2 > h or x2 <= x1 or y2 <= y1:
+        raise ValueError('창 영역이 전체 캡처 범위를 벗어났습니다.')
+    return desktop_frame[y1:y2, x1:x2]
 
-    def __init__(self, templates, max_width=800):
+
+class Detector:
+    """Multi-scale template matching and fast HSV color-blob detection; no game API access."""
+
+    def __init__(self, templates, max_width=800, mode='template'):
         self.templates = list(templates)
-        self.max_width = max_width
+        self.mode = mode
+        if mode == 'fast_template':
+            self.max_width = min(max_width, 480)
+            self.scales = (.75, 1.0, 1.3)
+        else:
+            self.max_width = max_width
+            self.scales = (.65, .8, 1.0, 1.2, 1.45)
+        self._needle_cache = {}
+        self._kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    def _needle(self, idx, template, tw, th):
+        key = (idx, tw, th)
+        needle = self._needle_cache.get(key)
+        if needle is None:
+            if len(self._needle_cache) > 256:
+                self._needle_cache.clear()
+            needle = cv2.resize(template.gray, (tw, th))
+            self._needle_cache[key] = needle
+        return needle
+
+    def _detect_color_blob(self, crop, ox, oy, threshold):
+        """Ultra-fast HSV color-blob detection for 8~9 tiled windows (experimental)."""
+        ratio = min(1.0, 480 / max(1, crop.shape[1]))
+        small = cv2.resize(crop, None, fx=ratio, fy=ratio) if ratio < 1 else crop
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        sh, sw = small.shape[:2]
+        min_area = max(36, int(sh * sw * .0008))
+        max_area = int(sh * sw * .35)
+        max_dist = max(.20, min(.75, 1.15 - threshold * .75))
+        found = []
+        for template in self.templates:
+            mask = cv2.inRange(hsv, template.hsv_lower, template.hsv_upper)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for contour in contours:
+                area = cv2.contourArea(contour)
+                if area < min_area or area > max_area:
+                    continue
+                x, y, bw, bh = cv2.boundingRect(contour)
+                if min(bw, bh) < 8:
+                    continue
+                aspect = bw / max(1, bh)
+                if aspect < .35 or aspect > 3.0:
+                    continue
+                patch_hsv = hsv[y:y + bh, x:x + bw]
+                bh_hist = cv2.calcHist([patch_hsv], [0, 1], None, [18, 8], [0, 180, 0, 256])
+                cv2.normalize(bh_hist, bh_hist)
+                dist = float(cv2.compareHist(template.hsv_hist, bh_hist, cv2.HISTCMP_BHATTACHARYYA))
+                if not math.isfinite(dist) or dist > max_dist:
+                    continue
+                score = max(0.0, min(1.0, 1.0 - dist))
+                found.append(Detection(round(x / ratio) + ox, round(y / ratio) + oy,
+                                       round(bw / ratio), round(bh / ratio), score,
+                                       template.label))
+        picked = []
+        for candidate in sorted(found, key=lambda d: d.score, reverse=True):
+            if all(iou(candidate, prev) < .3 for prev in picked):
+                picked.append(candidate)
+        return picked[:20]
 
     def detect(self, frame, roi, threshold=.84):
         if not self.templates:
             return []
         crop, (ox, oy) = normalized_roi(frame, roi)
+        if self.mode == 'color_blob':
+            return self._detect_color_blob(crop, ox, oy, threshold)
         ratio = min(1.0, self.max_width / crop.shape[1])
         small = cv2.resize(crop, None, fx=ratio, fy=ratio) if ratio < 1 else crop
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         found = []
-        for template in self.templates:
-            for scale in (.65, .8, 1.0, 1.2, 1.45):
+        for idx, template in enumerate(self.templates):
+            for scale in self.scales:
                 tw = round(template.gray.shape[1] * scale * ratio)
                 th = round(template.gray.shape[0] * scale * ratio)
                 if min(tw, th) < 10 or tw > gray.shape[1] or th > gray.shape[0]:
                     continue
-                needle = cv2.resize(template.gray, (tw, th))
+                needle = self._needle(idx, template, tw, th)
                 scores = cv2.matchTemplate(gray, needle, cv2.TM_CCOEFF_NORMED)
                 for _ in range(3):
                     _, score, _, pos = cv2.minMaxLoc(scores)
@@ -89,13 +175,10 @@ class Detector:
                     x, y = pos
                     # Grayscale alone confuses differently colored background objects.
                     patch = small[y:y + th, x:x + tw]
-                    original_hsv = cv2.cvtColor(template.image, cv2.COLOR_BGR2HSV)
                     patch_hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-                    ah = cv2.calcHist([original_hsv], [0, 1], None, [18, 8], [0, 180, 0, 256])
                     bh = cv2.calcHist([patch_hsv], [0, 1], None, [18, 8], [0, 180, 0, 256])
-                    cv2.normalize(ah, ah)
                     cv2.normalize(bh, bh)
-                    color_distance = cv2.compareHist(ah, bh, cv2.HISTCMP_BHATTACHARYYA)
+                    color_distance = cv2.compareHist(template.hsv_hist, bh, cv2.HISTCMP_BHATTACHARYYA)
                     if color_distance < .65:
                         found.append(Detection(round(x / ratio) + ox, round(y / ratio) + oy,
                                                round(tw / ratio), round(th / ratio), score,

@@ -7,7 +7,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from slime_assistant.vision import Template, Detector, Detection, Tracker
+from slime_assistant.vision import Template, Detector, Detection, Tracker, slice_window
 from slime_assistant.engine import Engine, Options
 from slime_assistant import windows as win
 
@@ -243,6 +243,214 @@ class LayoutTests(unittest.TestCase):
                 self.assertLessEqual(y + h, 1040)
                 for a, b, c, d in rects[n+1:]:
                     self.assertTrue(x + w <= a or a + c <= x or y + h <= b or b + d <= y)
+
+    def test_union_rect_covers_nine_tiled_windows(self):
+        rects = [{'left': x, 'top': y, 'width': w, 'height': h}
+                 for x, y, w, h in win.tile_rects(9, (10, 20, 1920, 1040))]
+        bounds = win.union_rect(rects)
+        self.assertEqual({'left': 10, 'top': 20, 'width': 1920, 'height': 1038}, bounds)
+
+
+class FastDetectorAndZTests(unittest.TestCase):
+    def test_fast_template_and_color_blob_detection(self):
+        slime = np.full((36, 44, 3), (20, 20, 20), np.uint8)
+        cv2.ellipse(slime, (22, 18), (18, 14), 0, 0, 360, (240, 200, 30), -1)
+        cv2.circle(slime, (16, 15), 3, (15, 15, 15), -1)
+        cv2.circle(slime, (28, 15), 3, (15, 15, 15), -1)
+        tpl = Template('blue_slime', slime)
+        frame = np.full((300, 480, 3), (18, 22, 18), np.uint8)
+        frame[120:156, 200:244] = slime
+        for mode in ('fast_template', 'color_blob'):
+            det = Detector([tpl], mode=mode)
+            matches = det.detect(frame, (.05, .05, .95, .95), .80)
+            self.assertTrue(matches, mode)
+            self.assertLess(abs(matches[0].center[0] - 222), 10, mode)
+            self.assertLess(abs(matches[0].center[1] - 138), 10, mode)
+            blank = np.full((300, 480, 3), (18, 22, 18), np.uint8)
+            self.assertEqual([], det.detect(blank, (.05, .05, .95, .95), .80), mode)
+
+    def test_slice_window_extracts_exact_subregion(self):
+        desktop = np.zeros((200, 300, 3), np.uint8)
+        desktop[40:100, 50:150] = (10, 20, 30)
+        part = slice_window(desktop, {'left': 100, 'top': 100, 'width': 300, 'height': 200},
+                            {'left': 150, 'top': 140, 'width': 100, 'height': 60})
+        self.assertEqual((60, 100, 3), part.shape)
+        self.assertTrue(np.all(part == (10, 20, 30)))
+
+    def test_cast_z_foreground_and_cursor_and_release(self):
+        driver = win.Input()
+        with patch.object(win, 'foreground', return_value=False), \
+             patch.object(driver, '_key') as key:
+            self.assertFalse(driver.cast_z(123))
+            key.assert_not_called()
+
+        with patch.object(win, 'foreground', return_value=True), \
+             patch.object(win, 'key_down', return_value=False), \
+             patch.object(driver, '_move_client', return_value=True) as move, \
+             patch.object(driver, '_key') as key:
+            self.assertTrue(driver.cast_z(123, stop=threading.Event(), target_point=(80, 60),
+                                          aim_cursor=True, hold_seconds=0))
+            move.assert_called_once_with(123, 80, 60)
+            self.assertEqual([((0x5A,), {}), ((0x5A, True), {})], key.call_args_list)
+            self.assertEqual(set(), driver.held)
+
+    def test_z_skill_action_modes_and_cooldown(self):
+        engine = Engine(queue.Queue())
+        state = {'seen': 10, 'attack_time': 0., 'z_time': -1e9, 'scan_time': 0.}
+        off_center_mid = Detection(115, 42, 16, 12, .99, 'slime')
+        center_mid = Detection(67, 44, 16, 12, .99, 'slime')
+
+        # 'center' mode aims before casting Z
+        engine.options = Options((), (), hunting=True, use_z_skill=True, z_range_ratio=.08,
+                                 z_aim_mode='center', confirm_frames=2)
+        self.assertEqual('aim', engine.action_for(off_center_mid, 2, (100, 150, 3), state, 10)[0])
+        self.assertEqual('z_skill', engine.action_for(center_mid, 2, (100, 150, 3), state, 10)[0])
+
+        # 'cursor' and 'auto' modes cast Z immediately without turning camera
+        for aim_mode in ('cursor', 'auto'):
+            engine.options = Options((), (), hunting=True, use_z_skill=True, z_range_ratio=.08,
+                                     z_aim_mode=aim_mode, confirm_frames=2)
+            self.assertEqual('z_skill', engine.action_for(off_center_mid, 2, (100, 150, 3), state, 10)[0])
+
+        # While Z is on 5s cooldown, falls back to walk or melee attack
+        state['z_time'] = 8.0
+        engine.options = Options((), (), hunting=True, use_z_skill=True, z_cooldown=5.0,
+                                 z_range_ratio=.08, near_ratio=.16, z_aim_mode='center', confirm_frames=2)
+        self.assertEqual(('walk',), engine.action_for(center_mid, 2, (100, 150, 3), state, 10))
+        near = Detection(65, 40, 20, 20, .99, 'slime')
+        self.assertEqual(('attack',), engine.action_for(near, 2, (100, 150, 3), state, 10))
+        # After 5s cooldown elapses, Z is ready again
+        self.assertEqual('z_skill', engine.action_for(center_mid, 2, (100, 150, 3), state, 13.1)[0])
+
+    def test_fast_pipeline_single_grab_for_nine_windows(self):
+        events = queue.Queue()
+        engine = Engine(events)
+        windows = tuple(win.Window(100 + i, i + 1, f'acc {i+1}') for i in range(9))
+        rects = {w.hwnd: {'left': x, 'top': y, 'width': w_px, 'height': h_px}
+                 for w, (x, y, w_px, h_px) in zip(windows, win.tile_rects(9, (0, 0, 1920, 1040)))}
+        engine.options = Options(windows, (), hunting=False, poll_interval=.01,
+                                 fast_pipeline=True, confirm_frames=2, use_z_skill=True)
+        grab_rects = []
+
+        class Screen:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def grab(self, rect):
+                grab_rects.append(rect)
+                return np.zeros((rect['height'], rect['width'], 4), np.uint8)
+
+        detect_calls = [0]
+
+        def fake_detect(*args):
+            detect_calls[0] += 1
+            if detect_calls[0] >= 18:
+                engine.stop()
+            return []
+
+        with patch('slime_assistant.engine.win.Input') as driver, \
+             patch('slime_assistant.engine.win.available', return_value=True), \
+             patch('slime_assistant.engine.win.current_window', return_value=999), \
+             patch('slime_assistant.engine.win.capture_problem', return_value=None), \
+             patch('slime_assistant.engine.win.key_down', return_value=False), \
+             patch('slime_assistant.engine.win.client_rect', side_effect=lambda hwnd: rects[hwnd]), \
+             patch('slime_assistant.engine.Detector') as detector, \
+             patch('slime_assistant.engine.mss.mss', return_value=Screen()):
+            detector.return_value.detect.side_effect = fake_detect
+            engine._run()
+            # 2 full cycles across 9 windows = exactly 2 whole-screen grabs (NOT 18 per-window grabs)
+            self.assertEqual(2, len(grab_rects))
+            self.assertEqual(1920, grab_rects[0]['width'])
+            self.assertEqual(18, detector.return_value.detect.call_count)
+            driver.return_value.cast_z.assert_not_called()
+
+    def test_fast_pipeline_z_priority_cooldown_and_stale_guard(self):
+        events = queue.Queue()
+        engine = Engine(events)
+        windows = (win.Window(101, 1, 'far_walk'), win.Window(202, 2, 'z_ready'), win.Window(303, 3, 'z_lost'))
+        rects = {
+            101: {'left': 0, 'top': 0, 'width': 200, 'height': 150},
+            202: {'left': 200, 'top': 0, 'width': 200, 'height': 150},
+            303: {'left': 400, 'top': 0, 'width': 200, 'height': 150},
+        }
+        engine.options = Options(windows, (), hunting=True, poll_interval=.01,
+                                 use_z_skill=True, z_cooldown=5.0, z_range_ratio=.08,
+                                 z_aim_mode='cursor', fast_pipeline=True, focus_delay=0.,
+                                 confirm_frames=2, turn_budget=.15, walk_seconds=.05, auto_recover=True)
+        current = [999]
+        activated = []
+        cycle_counter = [0]
+
+        def activate(hwnd):
+            activated.append(hwnd)
+            current[0] = hwnd
+            return True
+
+        class Screen:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def grab(self, rect):
+                if rect['width'] == 600:
+                    cycle_counter[0] += 1
+                    if cycle_counter[0] >= 4:
+                        engine.stop()
+                frame = np.zeros((rect['height'], rect['width'], 4), np.uint8)
+                # Tag each 200px band with its window id in channel 0 so detect knows which window it is
+                if rect['width'] == 600:
+                    frame[:, 0:200, 0] = 1
+                    frame[:, 200:400, 0] = 2
+                    frame[:, 400:600, 0] = 3
+                else:
+                    tag = 1 if rect['left'] == 0 else (2 if rect['left'] == 200 else 3)
+                    frame[:, :, 0] = tag
+                    frame[:, :, 1] = 1  # mark fresh re-observation
+                return frame
+
+        def fake_detect(frame, roi, threshold):
+            tag = int(frame[0, 0, 0])
+            is_fresh = int(frame[0, 0, 1]) == 1
+            if tag == 1:
+                # Far slime (height 6 / 150 = 0.04 < z_range_ratio 0.08): needs walk
+                return [Detection(95, 72, 10, 6, .99, 'slime')]
+            if tag == 2:
+                # In Z range (height 18 / 150 = 0.12 >= 0.08)
+                return [Detection(130, 66, 18, 18, .99, 'slime')]
+            if tag == 3:
+                # Disappears on fresh observe after activation! Must NOT cast Z!
+                return [] if is_fresh else [Detection(130, 66, 18, 18, .99, 'slime')]
+            return []
+
+        with patch('slime_assistant.engine.win.Input') as driver, \
+             patch('slime_assistant.engine.win.available', return_value=True), \
+             patch('slime_assistant.engine.win.activate', side_effect=activate), \
+             patch('slime_assistant.engine.win.current_window', side_effect=lambda: current[0]), \
+             patch('slime_assistant.engine.win.foreground', side_effect=lambda hwnd: current[0] == hwnd), \
+             patch('slime_assistant.engine.win.capture_problem', return_value=None), \
+             patch('slime_assistant.engine.win.key_down', return_value=False), \
+             patch('slime_assistant.engine.win.client_rect', side_effect=lambda hwnd: rects[hwnd]), \
+             patch('slime_assistant.engine.Detector') as detector, \
+             patch('slime_assistant.engine.mss.mss', return_value=Screen()):
+            driver.return_value.cast_z.return_value = True
+            detector.return_value.detect.side_effect = fake_detect
+            engine._run()
+            z_calls = [call.args[0] for call in driver.return_value.cast_z.call_args_list]
+            # Window 202 cast Z exactly once (5s cooldown blocks repeat), window 303 never cast Z on stale target!
+            self.assertEqual([202], z_calls)
+            self.assertEqual(202, activated[0])  # Z-ready window beat far-walk window 101!
+            self.assertEqual({101: 0, 202: 1, 303: 0}, engine.z_counts)
+
+    def test_fast_pipeline_emergency_stop_blocks_input(self):
+        events = queue.Queue()
+        engine = Engine(events)
+        windows = (win.Window(101, 1, 'acc 1'),)
+        engine.options = Options(windows, (), hunting=True, fast_pipeline=True, use_z_skill=True)
+        with patch('slime_assistant.engine.win.Input') as driver, \
+             patch('slime_assistant.engine.win.key_down', return_value=True), \
+             patch('slime_assistant.engine.mss.mss'):
+            engine._run()
+            driver.return_value.cast_z.assert_not_called()
+            driver.return_value.walk_pulse.assert_not_called()
+            driver.return_value.attack.assert_not_called()
+            driver.return_value.release.assert_called()
 
 
 if __name__ == '__main__':
