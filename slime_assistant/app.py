@@ -155,6 +155,7 @@ class App:
         self.cliff_guard = tk.BooleanVar(value=True)
         self.cliff_threshold = tk.DoubleVar(value=.58)
         self.ground_roi = DEFAULT_GROUND_ROI
+        self.auto_attack = tk.BooleanVar(value=True)
         self.z_counts = {}
         self.status = tk.StringVar(value='정지 — 창 선택 → 기준 이미지 등록 → 감지 전용으로 확인')
         self.detail = tk.StringVar(value='슬라임 종류마다 근거리·중거리 이미지를 여러 장 등록하면 인식에 도움이 됩니다.')
@@ -212,6 +213,7 @@ class App:
         row = ttk.Frame(controls)
         row.pack(fill='x', pady=(6, 0))
         ttk.Checkbutton(row, text='Z 스킬 자동 사용 (미검증)', variable=self.use_z_skill).pack(side='left')
+        ttk.Checkbutton(row, text='근접 평타 섞기', variable=self.auto_attack).pack(side='left', padx=(6, 0))
         for title, variable, start, end, increment in [
             ('Z 쿨(초)', self.z_cooldown, 1.0, 30.0, .5), ('Z 높이비', self.z_range, .02, .4, .01)]:
             ttk.Label(row, text=title).pack(side='left', padx=(8, 3))
@@ -586,7 +588,8 @@ class App:
                        detector_mode=self.detector_mode(), z_ui_roi=self.z_ui_roi,
                        z_ui_mode=z_ui_mode, z_ui_threshold=z_ui_threshold,
                        anti_stuck=self.anti_stuck.get(), cliff_guard=self.cliff_guard.get(),
-                       ground_roi=self.ground_roi, cliff_threshold=cliff_threshold)
+                       ground_roi=self.ground_roi, cliff_threshold=cliff_threshold,
+                       auto_attack=self.auto_attack.get())
 
     def toggle(self):
         if self.running:
@@ -679,7 +682,8 @@ class App:
                 'z_ui_roi': list(self.z_ui_roi) if self.z_ui_roi is not None else None,
                 'z_ui_mode': self.z_ui_mode(), 'z_ui_threshold': float(self.z_ui_threshold.get()),
                 'anti_stuck': self.anti_stuck.get(), 'cliff_guard': self.cliff_guard.get(),
-                'cliff_threshold': float(self.cliff_threshold.get()), 'ground_roi': list(self.ground_roi)}
+                'cliff_threshold': float(self.cliff_threshold.get()), 'ground_roi': list(self.ground_roi),
+                'auto_attack': self.auto_attack.get()}
 
     def save_settings(self):
         try:
@@ -719,7 +723,8 @@ class App:
             for key, variable in [('chase_enabled', self.approach), ('auto_recover', self.auto_recover),
                                   ('scan', self.scan), ('minimize_monitor', self.minimize_monitor),
                                   ('use_z_skill', self.use_z_skill), ('fast_pipeline', self.fast_pipeline),
-                                  ('anti_stuck', self.anti_stuck), ('cliff_guard', self.cliff_guard)]:
+                                  ('anti_stuck', self.anti_stuck), ('cliff_guard', self.cliff_guard),
+                                  ('auto_attack', self.auto_attack)]:
                 if isinstance(data.get(key), bool):
                     variable.set(data[key])
             z_map = {'center': '정면/중앙 조준', 'cursor': '마우스 커서 조준', 'auto': '자동 타겟 (즉시 Z)'}

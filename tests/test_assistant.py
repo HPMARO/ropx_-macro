@@ -315,14 +315,20 @@ class FastDetectorAndZTests(unittest.TestCase):
                                      z_aim_mode=aim_mode, confirm_frames=2)
             self.assertEqual('z_skill', engine.action_for(off_center_mid, 2, (100, 150, 3), state, 10)[0])
 
-        # While Z is on 5s cooldown, falls back to walk or melee attack
+        # While Z is on 5s cooldown, falls back to walk or melee attack (when auto_attack=True)
         state['z_time'] = 8.0
         engine.options = Options((), (), hunting=True, use_z_skill=True, z_cooldown=5.0,
-                                 z_range_ratio=.08, near_ratio=.16, z_aim_mode='center', confirm_frames=2)
+                                 z_range_ratio=.08, near_ratio=.16, z_aim_mode='center', confirm_frames=2,
+                                 auto_attack=True)
         self.assertEqual(('walk',), engine.action_for(center_mid, 2, (100, 150, 3), state, 10))
         near = Detection(65, 40, 20, 20, .99, 'slime')
         self.assertEqual(('attack',), engine.action_for(near, 2, (100, 150, 3), state, 10))
-        # After 5s cooldown elapses, Z is ready again
+        # With auto_attack=False (Z-only mode), melee click is suppressed while Z is cooling
+        engine.options = Options((), (), hunting=True, use_z_skill=True, z_cooldown=5.0,
+                                 z_range_ratio=.08, near_ratio=.16, z_aim_mode='center', confirm_frames=2,
+                                 auto_attack=False)
+        self.assertIsNone(engine.action_for(near, 2, (100, 150, 3), state, 10))
+        # After 5s cooldown elapses, Z is ready again even when auto_attack=False
         self.assertEqual('z_skill', engine.action_for(center_mid, 2, (100, 150, 3), state, 13.1)[0])
 
     def test_fast_pipeline_single_grab_for_nine_windows(self):

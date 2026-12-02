@@ -48,6 +48,7 @@ class Options:
     cliff_guard: bool = False
     ground_roi: tuple = DEFAULT_GROUND_ROI
     cliff_threshold: float = .58
+    auto_attack: bool = True  # True: mix melee sword clicks while Z cools; False: Z-only (no clicks)
 
 
 class ObservationError(RuntimeError):
@@ -134,7 +135,7 @@ class Engine:
                 if cliff_hits >= 1:
                     return None
                 return ('walk',) if o.auto_approach else None
-            if now - state['attack_time'] >= o.attack_interval:
+            if o.auto_attack and now - state['attack_time'] >= o.attack_interval:
                 return ('attack',)
         scan_wait = 1.2 if o.fast_pipeline else 2.0
         if not target and o.auto_scan and now - state['seen'] > scan_wait and now - state['scan_time'] > .5:
