@@ -8,7 +8,10 @@ import time
 import mss
 import numpy as np
 
-from .vision import Detector, Tracker, preview, dashboard, slice_window, z_ui_active, motion_snapshot, frame_motion
+from .vision import (
+    Detector, Tracker, preview, dashboard, slice_window, z_ui_active,
+    motion_snapshot, frame_motion, DEFAULT_GROUND_ROI, ground_signature, cliff_ahead
+)
 from . import windows as win
 
 
@@ -42,6 +45,9 @@ class Options:
     z_ui_mode: str = 'off'  # 'off' | 'ui_only' | 'ui_and_slime'
     z_ui_threshold: float = .55
     anti_stuck: bool = False
+    cliff_guard: bool = False
+    ground_roi: tuple = DEFAULT_GROUND_ROI
+    cliff_threshold: float = .58
 
 
 class ObservationError(RuntimeError):
@@ -92,7 +98,11 @@ class Engine:
 
     def action_for(self, target, hits, shape, state, now):
         o = self.options
-        if o.anti_stuck and state.get('stuck_count', 0) >= 2:
+        cliff_hits = state.get('cliff_hits', 0) if o.cliff_guard else 0
+        # Highest safety guard: back away & turn around when cliff/void is confirmed ahead.
+        if cliff_hits >= 2:
+            return ('retreat', state.get('cliff_dir', 1))
+        if o.anti_stuck and state.get('stuck_count', 0) >= 2 and cliff_hits == 0:
             return ('evade', state.get('evade_dir', 1))
         use_z_ui = o.use_z_skill and o.z_ui_roi is not None and o.z_ui_mode != 'off'
         z_lit = bool(state.get('z_ui_lit', False))
@@ -120,6 +130,9 @@ class Engine:
                 return ('aim', max(-45, min(45, round(ex * o.camera_gain))),
                         max(-35, min(35, round(ey * o.camera_gain))))
             if size_ratio < o.near_ratio:
+                # Immediately stop walking forward on the first suspected cliff frame.
+                if cliff_hits >= 1:
+                    return None
                 return ('walk',) if o.auto_approach else None
             if now - state['attack_time'] >= o.attack_interval:
                 return ('attack',)
@@ -133,6 +146,8 @@ class Engine:
         kind = action[0]
         last_turn = state.get('last_turn', 0.)
         z_time = state.get('z_time', -1e9)
+        if kind == 'retreat':
+            return (-1, last_turn, 0.)
         if kind == 'z_skill':
             return (0, z_time, last_turn)
         if kind == 'attack':
@@ -159,6 +174,18 @@ class Engine:
         else:
             state['z_ui_lit'] = False
             state['z_ui_score'] = 0.0
+        if o.cliff_guard:
+            if state.get('safe_ground') is None:
+                state['safe_ground'] = ground_signature(frame, o.ground_roi)
+                state['cliff_hits'] = 0
+                state['cliff_score'] = 0.0
+            else:
+                danger, c_score = cliff_ahead(frame, state['safe_ground'], o.ground_roi, o.cliff_threshold, matches)
+                state['cliff_hits'] = state.get('cliff_hits', 0) + 1 if danger else 0
+                state['cliff_score'] = c_score
+        else:
+            state['cliff_hits'] = 0
+            state['cliff_score'] = 0.0
         if o.anti_stuck:
             snap = motion_snapshot(frame, o.roi)
             prev_walk_snap = state.get('walk_snap')
@@ -237,6 +264,14 @@ class Engine:
                 state['tracker'].reset()
                 state['scan_time'] = time.monotonic()
             phase = '방향 조정' if kind == 'aim' else '회전 탐색'
+        elif kind == 'retreat':
+            driver.retreat_cliff(window.hwnd, self.stop_event, right_button=o.right_aim, turn_dx=140 * action[1])
+            state['cliff_dir'] = -state.get('cliff_dir', 1)
+            state['cliff_hits'] = 0
+            state['stuck_count'] = 0
+            state['walk_snap'] = None
+            state['tracker'].reset()
+            phase = '낭떠러지 회피(후진)'
         elif kind == 'evade':
             driver.evade_stuck(window.hwnd, self.stop_event, direction=action[1], right_button=o.right_aim)
             state['evade_dir'] = -state.get('evade_dir', 1)
@@ -321,10 +356,13 @@ class Engine:
                 if observation is None:
                     return live, expected_focus
                 frame, matches, target, hits = observation
-                pictures[window.hwnd] = preview(frame, matches, target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False))
+                g_roi = o.ground_roi if o.cliff_guard else None
+                c_danger = state.get('cliff_hits', 0) >= 1
+                pictures[window.hwnd] = preview(frame, matches, target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False), g_roi, c_danger)
+                c_tag = ' | 낭떠러지!' if c_danger else ''
                 z_tag = ' | Z:ON' if state.get('z_ui_lit') else (' | Z준비' if self.z_ready(state, time.monotonic()) else '')
-                labels[window.hwnd] = f'{len(matches)} found / {hits}c{z_tag}'
-                self.events.put(('monitor', (window, f'감지 {len(matches)} / 확인 {hits}회{z_tag}')))
+                labels[window.hwnd] = f'{len(matches)} found / {hits}c{z_tag}{c_tag}'
+                self.events.put(('monitor', (window, f'감지 {len(matches)} / 확인 {hits}회{z_tag}{c_tag}')))
                 now = time.monotonic()
                 action = self.action_for(target, hits, frame.shape, state, now)
                 if o.hunting and action:
@@ -382,7 +420,9 @@ class Engine:
                     if fresh is None or self.interrupted():
                         break
                     fresh_frame, fresh_matches, fresh_target, confirmations = fresh
-                    pictures[window.hwnd] = preview(fresh_frame, fresh_matches, fresh_target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False))
+                    g_roi = o.ground_roi if o.cliff_guard else None
+                    pictures[window.hwnd] = preview(fresh_frame, fresh_matches, fresh_target, o.roi, o.z_ui_roi,
+                                                    state.get('z_ui_lit', False), g_roi, state.get('cliff_hits', 0) >= 1)
                     action = self.action_for(fresh_target, confirmations, fresh_frame.shape, state, time.monotonic())
                     if not win.foreground(window.hwnd):
                         raise ObservationError('입력 전 포커스 변경: 재확인 예정')
@@ -391,8 +431,8 @@ class Engine:
                     remaining = turn_deadline - time.monotonic()
                     step_walk = min(o.walk_seconds, max(.05, remaining)) if action[0] == 'walk' else None
                     kind = self._execute_action(window, state, action, driver, counts, z_counts, walk_seconds=step_walk)
-                    # Instant-yield actions: Z one-shot, melee tap, scan step, or stuck evade finish immediately.
-                    if kind in ('z_skill', 'attack', 'scan', 'evade') or time.monotonic() >= turn_deadline:
+                    # Instant-yield actions: Z one-shot, melee tap, scan step, stuck evade, or cliff retreat.
+                    if kind in ('z_skill', 'attack', 'scan', 'evade', 'retreat') or time.monotonic() >= turn_deadline:
                         break
                 state['failures'] = 0
                 state['retry_at'] = 0.
@@ -413,7 +453,9 @@ class Engine:
                           'retry_at': 0., 'failures': 0,
                           'z_ui_lit': False, 'z_ui_score': 0.0,
                           'curr_snap': None, 'walk_snap': None,
-                          'stuck_count': 0, 'evade_dir': 1} for w in o.targets}
+                          'stuck_count': 0, 'evade_dir': 1,
+                          'safe_ground': None, 'cliff_hits': 0,
+                          'cliff_score': 0.0, 'cliff_dir': 1} for w in o.targets}
         counts = {w.hwnd: 0 for w in o.targets}
         z_counts = {w.hwnd: 0 for w in o.targets}
         self.z_counts = dict(z_counts)
@@ -476,7 +518,9 @@ class Engine:
                                 if observation is None or self.interrupted():
                                     break
                                 frame, matches, target, hits = observation
-                                pictures[window.hwnd] = preview(frame, matches, target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False))
+                                g_roi = o.ground_roi if o.cliff_guard else None
+                                pictures[window.hwnd] = preview(frame, matches, target, o.roi, o.z_ui_roi,
+                                                                state.get('z_ui_lit', False), g_roi, state.get('cliff_hits', 0) >= 1)
                                 labels[window.hwnd] = f'{len(matches)} found / {hits} confirmations'
                                 self.events.put(('monitor', (window, f'감지 {len(matches)} / 확인 {hits}회')))
                                 action = self.action_for(target, hits, frame.shape, state, time.monotonic())

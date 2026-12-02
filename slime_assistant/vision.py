@@ -108,6 +108,53 @@ def motion_snapshot(frame, roi):
     return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
 
+DEFAULT_GROUND_ROI = (.30, .72, .70, .90)
+
+
+def ground_signature(frame, ground_roi=DEFAULT_GROUND_ROI):
+    """Capture color histogram, brightness, and texture of safe ground ahead of feet."""
+    patch, _ = normalized_roi(frame, ground_roi)
+    if patch.size == 0:
+        return None
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [18, 8], [0, 180, 0, 256])
+    cv2.normalize(hist, hist)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    return {
+        'hist': hist,
+        'v_mean': float(hsv[:, :, 2].mean()) / 255.0,
+        'std': float(gray.std()),
+    }
+
+
+def cliff_ahead(frame, safe_ground, ground_roi=DEFAULT_GROUND_ROI, threshold=.58, detections=()):
+    """Heuristic cliff/void check: compares lower-center ground pixels against safe ground."""
+    if safe_ground is None:
+        return False, 0.0
+    h, w = frame.shape[:2]
+    gx1 = round(ground_roi[0] * w)
+    gy1 = round(ground_roi[1] * h)
+    gx2 = round(ground_roi[2] * w)
+    gy2 = round(ground_roi[3] * h)
+    g_area = max(1, (gx2 - gx1) * (gy2 - gy1))
+    # Do not mistake a close slime standing right at our feet for a cliff drop-off.
+    for d in detections:
+        ox = max(0, min(gx2, d.x + d.w) - max(gx1, d.x))
+        oy = max(0, min(gy2, d.y + d.h) - max(gy1, d.y))
+        if (ox * oy) / g_area >= .30:
+            return False, 0.0
+    sig = ground_signature(frame, ground_roi)
+    if sig is None:
+        return False, 0.0
+    dist = float(cv2.compareHist(safe_ground['hist'], sig['hist'], cv2.HISTCMP_BHATTACHARYYA))
+    if not math.isfinite(dist):
+        dist = 0.0
+    # Smooth sky/void suddenly replacing textured terrain is a strong cliff signal.
+    if safe_ground['std'] >= 12.0 and sig['std'] < 6.0 and abs(sig['v_mean'] - safe_ground['v_mean']) > .18:
+        dist = max(dist, .85)
+    return dist >= threshold, dist
+
+
 def frame_motion(prev_snap, curr_snap):
     """Mean absolute pixel difference (0..255) between two motion snapshots."""
     if prev_snap is None or curr_snap is None or prev_snap.shape != curr_snap.shape:
@@ -247,11 +294,18 @@ class Tracker:
         return target, self.hits
 
 
-def preview(frame, detections, target, roi, z_ui_roi=None, z_lit=False):
+def preview(frame, detections, target, roi, z_ui_roi=None, z_lit=False, ground_roi=None, cliff_danger=False):
     canvas = frame.copy()
     h, w = frame.shape[:2]
     x1, y1, x2, y2 = (round(roi[i] * (w if i % 2 == 0 else h)) for i in range(4))
     cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 180, 30), 2)
+    if ground_roi is not None:
+        gx1, gy1, gx2, gy2 = (round(ground_roi[i] * (w if i % 2 == 0 else h)) for i in range(4))
+        g_color = (40, 60, 255) if cliff_danger else (220, 190, 90)
+        cv2.rectangle(canvas, (gx1, gy1), (gx2, gy2), g_color, 2)
+        if cliff_danger:
+            cv2.putText(canvas, 'CLIFF!', (gx1 + 4, max(16, gy1 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, .5, g_color, 2)
     if z_ui_roi is not None:
         zx1, zy1, zx2, zy2 = (round(z_ui_roi[i] * (w if i % 2 == 0 else h)) for i in range(4))
         z_color = (40, 255, 120) if z_lit else (140, 140, 140)

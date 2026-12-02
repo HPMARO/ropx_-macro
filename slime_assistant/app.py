@@ -19,7 +19,7 @@ from PIL import Image, ImageTk
 
 from . import windows as win
 from .engine import Engine, Options
-from .vision import Detector, Template, Tracker, preview, z_ui_active
+from .vision import Detector, Template, Tracker, preview, z_ui_active, DEFAULT_GROUND_ROI
 
 
 def data_directory():
@@ -152,6 +152,9 @@ class App:
         self.z_ui_label = tk.StringVar(value='사용 안 함')
         self.z_ui_threshold = tk.DoubleVar(value=.55)
         self.anti_stuck = tk.BooleanVar(value=False)
+        self.cliff_guard = tk.BooleanVar(value=True)
+        self.cliff_threshold = tk.DoubleVar(value=.58)
+        self.ground_roi = DEFAULT_GROUND_ROI
         self.z_counts = {}
         self.status = tk.StringVar(value='정지 — 창 선택 → 기준 이미지 등록 → 감지 전용으로 확인')
         self.detail = tk.StringVar(value='슬라임 종류마다 근거리·중거리 이미지를 여러 장 등록하면 인식에 도움이 됩니다.')
@@ -233,26 +236,30 @@ class App:
         row = ttk.Frame(controls)
         row.pack(fill='x', pady=(6, 0))
         ttk.Checkbutton(row, text='몹 추적·접근 W', variable=self.approach).pack(side='left')
-        ttk.Checkbutton(row, text='미감지 시 회전 탐색 (실험)', variable=self.scan).pack(side='left', padx=8)
-        ttk.Checkbutton(row, text='나무 막힘 회피 (점프+옆걸음)', variable=self.anti_stuck).pack(side='left', padx=4)
+        ttk.Checkbutton(row, text='미감지 시 회전 탐색 (실험)', variable=self.scan).pack(side='left', padx=6)
+        ttk.Checkbutton(row, text='나무 막힘 회피', variable=self.anti_stuck).pack(side='left', padx=4)
+        ttk.Checkbutton(row, text='낭떠러지 회피 (발밑 감시)', variable=self.cliff_guard).pack(side='left', padx=4)
+        ttk.Label(row, text='민감도').pack(side='left', padx=(4, 2))
+        ttk.Spinbox(row, textvariable=self.cliff_threshold, from_=.25, to=.90, increment=.03, width=4).pack(side='left')
         camera = ttk.Combobox(row, textvariable=self.camera_mode,
-                             values=['1인칭 (권장)', '3인칭 (우클릭 회전)'], state='readonly', width=21)
+                             values=['1인칭 (권장)', '3인칭 (우클릭 회전)'], state='readonly', width=19)
         camera.pack(side='left', padx=(6, 0))
         camera.bind('<<ComboboxSelected>>', self.camera_changed)
-        ttk.Checkbutton(row, text='시작 시 도우미 최소화', variable=self.minimize_monitor).pack(side='left', padx=6)
+        ttk.Checkbutton(row, text='시작 시 최소화', variable=self.minimize_monitor).pack(side='left', padx=4)
         row = ttk.Frame(controls)
         row.pack(fill='x', pady=(5, 0))
         ttk.Label(row, text='Z UI 감지').pack(side='left')
         ttk.Combobox(row, textvariable=self.z_ui_label,
                      values=['사용 안 함', 'Z 활성화만으로 발사', 'Z 활성화 + 슬라임'],
-                     state='readonly', width=18).pack(side='left', padx=(4, 8))
+                     state='readonly', width=18).pack(side='left', padx=(4, 6))
         ttk.Label(row, text='Z 밝기').pack(side='left')
-        ttk.Spinbox(row, textvariable=self.z_ui_threshold, from_=.10, to=.95, increment=.05, width=5).pack(side='left', padx=(3, 8))
-        ttk.Button(row, text='Z 아이콘 영역 지정', command=self.crop_z_ui_roi).pack(side='left')
-        ttk.Button(row, text='Z 영역 해제', command=self.clear_z_ui_roi).pack(side='left', padx=(4, 10))
-        ttk.Checkbutton(row, text='가림·일시 오류 자동 복구', variable=self.auto_recover).pack(side='left')
+        ttk.Spinbox(row, textvariable=self.z_ui_threshold, from_=.10, to=.95, increment=.05, width=4).pack(side='left', padx=(3, 6))
+        ttk.Button(row, text='Z 아이콘 지정', command=self.crop_z_ui_roi).pack(side='left')
+        ttk.Button(row, text='Z 해제', command=self.clear_z_ui_roi).pack(side='left', padx=(3, 6))
+        ttk.Button(row, text='바닥 영역 지정', command=self.crop_ground_roi).pack(side='left', padx=(0, 8))
+        ttk.Checkbutton(row, text='가림·오류 자동 복구', variable=self.auto_recover).pack(side='left')
         ttk.Button(row, text='인식 영역 지정', command=self.crop_roi).pack(side='right')
-        ttk.Button(row, text='설정 저장', command=self.save_settings).pack(side='right', padx=8)
+        ttk.Button(row, text='설정 저장', command=self.save_settings).pack(side='right', padx=6)
         row = ttk.Frame(outer)
         row.pack(fill='x', pady=(0, 6))
         self.start_button = ttk.Button(row, text='시작 / 정지 (F8)', command=self.toggle)
@@ -460,6 +467,21 @@ class App:
         self.save_settings()
         self.log('Z 아이콘 영역 지정을 해제했습니다.')
 
+    def crop_ground_roi(self):
+        frame = self.require_frame()
+        if frame is not None:
+            CropDialog(self.root, frame, '발밑 바닥 감시 영역 — 하단 UI를 제외한 바로 앞 땅 영역을 드래그',
+                       self.set_ground_roi, min_size=20)
+
+    def set_ground_roi(self, rect, frame):
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = rect
+        self.ground_roi = (x1 / w, y1 / h, x2 / w, y2 / h)
+        self.cliff_guard.set(True)
+        self.save_settings()
+        self.log('발밑 바닥 감시 영역을 저장했습니다. 사냥 시작 시 각 계정이 서 있는 안전한 바닥 색상을 자동 기준 등록합니다.')
+        self.test_image()
+
     def load_templates(self):
         self.templates = []
         self.template_paths = []
@@ -526,8 +548,9 @@ class App:
         self.approach.set(True)
         self.scan.set(True)
         self.anti_stuck.set(True)
+        self.cliff_guard.set(True)
         self.save_settings()
-        self.log('8~9창 Z 고속 프리셋 적용 완료 (실게임 미검증 임시값 — Z 아이콘 영역·조준 방식·전환 대기를 게임에서 보정하세요).')
+        self.log('8~9창 Z 고속 프리셋 적용 완료 (실게임 미검증 임시값 — Z 아이콘 영역·낭떠러지 민감도·전환 대기를 게임에서 보정하세요).')
         self.status.set('8~9창 Z 고속 프리셋 적용됨 — 먼저 감지 전용으로 인식 속도를 확인하세요')
 
     def checked_options(self):
@@ -538,20 +561,20 @@ class App:
             raise ValueError('슬라임 기준 이미지를 한 장 이상 등록하세요.')
         threshold, poll_interval, near, gain, interval = (float(v.get()) for v in
                                                    (self.threshold, self.poll_interval, self.near, self.gain, self.interval))
-        z_cooldown, z_range, focus_delay, turn_budget, walk_seconds, z_ui_threshold = (
+        z_cooldown, z_range, focus_delay, turn_budget, walk_seconds, z_ui_threshold, cliff_threshold = (
             float(v.get()) for v in (self.z_cooldown, self.z_range, self.focus_delay, self.turn_budget,
-                                     self.walk_seconds, self.z_ui_threshold)
+                                     self.walk_seconds, self.z_ui_threshold, self.cliff_threshold)
         )
         confirm_frames = int(self.confirm_frames.get())
         z_ui_mode = self.z_ui_mode()
         if z_ui_mode != 'off' and self.z_ui_roi is None:
-            raise ValueError('Z UI 감지를 쓰려면 먼저 [Z 아이콘 영역 지정]으로 Z 버튼 위치를 지정하세요.')
+            raise ValueError('Z UI 감지를 쓰려면 먼저 [Z 아이콘 지정]으로 Z 버튼 위치를 지정하세요.')
         if not (.6 <= threshold <= .99 and .02 <= poll_interval <= 3 and .03 <= near <= .5
                 and .02 <= gain <= .8 and .2 <= interval <= 3
                 and .5 <= z_cooldown <= 30.0 and .02 <= z_range <= .4
                 and .0 <= focus_delay <= .5 and .15 <= turn_budget <= 2.5
                 and .05 <= walk_seconds <= .8 and 1 <= confirm_frames <= 5
-                and .10 <= z_ui_threshold <= .95):
+                and .10 <= z_ui_threshold <= .95 and .25 <= cliff_threshold <= .90):
             raise ValueError('설정값이 허용 범위를 벗어났습니다.')
         return Options(targets, tuple(self.templates), self.roi, threshold,
                        self.mode.get().startswith('사냥'), poll_interval, self.approach.get(), self.scan.get(),
@@ -562,7 +585,8 @@ class App:
                        turn_budget=turn_budget, walk_seconds=walk_seconds,
                        detector_mode=self.detector_mode(), z_ui_roi=self.z_ui_roi,
                        z_ui_mode=z_ui_mode, z_ui_threshold=z_ui_threshold,
-                       anti_stuck=self.anti_stuck.get())
+                       anti_stuck=self.anti_stuck.get(), cliff_guard=self.cliff_guard.get(),
+                       ground_roi=self.ground_roi, cliff_threshold=cliff_threshold)
 
     def toggle(self):
         if self.running:
@@ -623,7 +647,8 @@ class App:
             target, _ = Tracker().update(detections, frame.shape)
             z_lit, z_score = (z_ui_active(frame, self.z_ui_roi, float(self.z_ui_threshold.get()))
                               if self.z_ui_roi is not None else (False, 0.0))
-            self.show_frame(preview(frame, detections, target, self.roi, self.z_ui_roi, z_lit))
+            g_roi = self.ground_roi if self.cliff_guard.get() else None
+            self.show_frame(preview(frame, detections, target, self.roi, self.z_ui_roi, z_lit, g_roi, False))
             z_info = f' | Z UI {z_score:.2f}({"활성" if z_lit else "비활성"})' if self.z_ui_roi is not None else ''
             self.detail.set(f'사진 시험({self.detector_label.get()}, {elapsed_ms:.1f}ms): {len(detections)}개 감지{z_info}. 노란 박스=우선 표적. 실제 게임 입력 없음.')
             self.log(f'사진 인식 시험({mode}): 후보 {len(detections)}개 / {elapsed_ms:.1f}ms{z_info}')
@@ -653,7 +678,8 @@ class App:
                 'turn_budget': float(self.turn_budget.get()), 'walk_seconds': float(self.walk_seconds.get()),
                 'z_ui_roi': list(self.z_ui_roi) if self.z_ui_roi is not None else None,
                 'z_ui_mode': self.z_ui_mode(), 'z_ui_threshold': float(self.z_ui_threshold.get()),
-                'anti_stuck': self.anti_stuck.get()}
+                'anti_stuck': self.anti_stuck.get(), 'cliff_guard': self.cliff_guard.get(),
+                'cliff_threshold': float(self.cliff_threshold.get()), 'ground_roi': list(self.ground_roi)}
 
     def save_settings(self):
         try:
@@ -676,11 +702,15 @@ class App:
             z_ui_roi = data.get('z_ui_roi')
             if isinstance(z_ui_roi, list) and len(z_ui_roi) == 4 and 0 <= z_ui_roi[0] < z_ui_roi[2] <= 1 and 0 <= z_ui_roi[1] < z_ui_roi[3] <= 1:
                 self.z_ui_roi = tuple(z_ui_roi)
+            g_roi = data.get('ground_roi')
+            if isinstance(g_roi, list) and len(g_roi) == 4 and 0 <= g_roi[0] < g_roi[2] <= 1 and 0 <= g_roi[1] < g_roi[3] <= 1:
+                self.ground_roi = tuple(g_roi)
             for key, variable in [('threshold', self.threshold), ('poll_interval', self.poll_interval), ('near', self.near),
                                   ('gain', self.gain), ('interval', self.interval),
                                   ('z_cooldown', self.z_cooldown), ('z_range', self.z_range),
                                   ('focus_delay', self.focus_delay), ('turn_budget', self.turn_budget),
-                                  ('walk_seconds', self.walk_seconds), ('z_ui_threshold', self.z_ui_threshold)]:
+                                  ('walk_seconds', self.walk_seconds), ('z_ui_threshold', self.z_ui_threshold),
+                                  ('cliff_threshold', self.cliff_threshold)]:
                 value = data.get(key)
                 if isinstance(value, (float, int)):
                     variable.set(value)
@@ -689,7 +719,7 @@ class App:
             for key, variable in [('chase_enabled', self.approach), ('auto_recover', self.auto_recover),
                                   ('scan', self.scan), ('minimize_monitor', self.minimize_monitor),
                                   ('use_z_skill', self.use_z_skill), ('fast_pipeline', self.fast_pipeline),
-                                  ('anti_stuck', self.anti_stuck)]:
+                                  ('anti_stuck', self.anti_stuck), ('cliff_guard', self.cliff_guard)]:
                 if isinstance(data.get(key), bool):
                     variable.set(data[key])
             z_map = {'center': '정면/중앙 조준', 'cursor': '마우스 커서 조준', 'auto': '자동 타겟 (즉시 Z)'}

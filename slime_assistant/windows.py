@@ -371,3 +371,32 @@ class Input:
         if foreground(hwnd) and not key_down(0x78) and (stop is None or not stop.is_set()):
             self.aim(hwnd, 28 * (1 if direction >= 0 else -1), 0, right_button)
         return True
+
+    def retreat_cliff(self, hwnd, stop, right_button=False, back_seconds=.25, turn_dx=140):
+        """Back away (S) from suspected cliff/drop-off and turn around smoothly."""
+        if not foreground(hwnd) or key_down(0x78) or (stop is not None and stop.is_set()):
+            return False
+        # Release forward W first if somehow still held, then press S (0x53)
+        self.release()
+        self._key(0x53)
+        self.held.add(0x53)
+        try:
+            deadline = time.monotonic() + max(.05, back_seconds)
+            while time.monotonic() < deadline:
+                if key_down(0x78) or not foreground(hwnd):
+                    break
+                if stop is not None and stop.wait(.01):
+                    break
+                if stop is None:
+                    time.sleep(.01)
+        finally:
+            self._key(0x53, True)
+            self.held.discard(0x53)
+        step = round(turn_dx / 3)
+        for _ in range(3):
+            if not foreground(hwnd) or key_down(0x78) or (stop is not None and stop.is_set()):
+                break
+            self.aim(hwnd, step, 0, right_button)
+            if stop is not None and stop.wait(.01):
+                break
+        return True

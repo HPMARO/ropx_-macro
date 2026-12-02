@@ -8,7 +8,8 @@ import cv2
 import numpy as np
 
 from slime_assistant.vision import (
-    Template, Detector, Detection, Tracker, slice_window, z_ui_active, motion_snapshot, frame_motion
+    Template, Detector, Detection, Tracker, slice_window, z_ui_active,
+    motion_snapshot, frame_motion, ground_signature, cliff_ahead
 )
 from slime_assistant.engine import Engine, Options
 from slime_assistant import windows as win
@@ -544,6 +545,90 @@ class FastDetectorAndZTests(unittest.TestCase):
             detector.return_value.detect.return_value = [Detection(94, 70, 12, 10, .99, 'slime')]
             engine._run()
             self.assertEqual([(101, 1)], evades)
+
+    def test_cliff_ahead_detects_void_and_ignores_slime_at_feet(self):
+        rng = np.random.default_rng(7)
+        # Safe textured green grass ground
+        grass = np.zeros((200, 300, 3), np.uint8)
+        grass[:, :, 1] = rng.integers(110, 175, (200, 300), dtype=np.uint8)
+        grass[:, :, 0] = rng.integers(30, 60, (200, 300), dtype=np.uint8)
+        grass[:, :, 2] = rng.integers(30, 60, (200, 300), dtype=np.uint8)
+        safe = ground_signature(grass)
+        self.assertFalse(cliff_ahead(grass, safe, threshold=.58)[0])
+
+        # Bright uniform sky/void ahead in lower-center band
+        cliff = grass.copy()
+        cliff[140:185, 85:215] = (245, 225, 195)
+        self.assertTrue(cliff_ahead(cliff, safe, threshold=.58)[0])
+        # A close slime covering our feet should NOT trigger false cliff alarm
+        slime_at_feet = [Detection(90, 130, 120, 60, .95, 'slime')]
+        self.assertFalse(cliff_ahead(cliff, safe, threshold=.58, detections=slime_at_feet)[0])
+
+    def test_retreat_cliff_requires_foreground_and_releases_s_key(self):
+        driver = win.Input()
+        with patch.object(win, 'foreground', return_value=False), \
+             patch.object(driver, '_key') as key:
+            self.assertFalse(driver.retreat_cliff(123, threading.Event()))
+            key.assert_not_called()
+
+        with patch.object(win, 'foreground', return_value=True), \
+             patch.object(win, 'key_down', return_value=False), \
+             patch.object(driver, 'aim', return_value=True) as aim, \
+             patch.object(driver, '_key') as key:
+            self.assertTrue(driver.retreat_cliff(123, threading.Event(), back_seconds=.05, turn_dx=120))
+            self.assertEqual([(0x53,), (0x53, True)], [c.args for c in key.call_args_list])
+            self.assertEqual(set(), driver.held)
+            self.assertEqual(3, aim.call_count)
+
+    def test_cliff_guard_blocks_walk_and_triggers_retreat_in_engine(self):
+        events = queue.Queue()
+        engine = Engine(events)
+        windows = (win.Window(101, 1, 'acc 1'),)
+        rects = {101: {'left': 0, 'top': 0, 'width': 200, 'height': 150}}
+        engine.options = Options(windows, (), hunting=True, poll_interval=.01,
+                                 fast_pipeline=True, focus_delay=0., confirm_frames=1,
+                                 turn_budget=.25, walk_seconds=.05, near_ratio=.25,
+                                 cliff_guard=True, cliff_threshold=.55, auto_recover=True)
+        rng = np.random.default_rng(11)
+        grass = np.zeros((150, 200, 4), np.uint8)
+        grass[:, :, 1] = rng.integers(120, 180, (150, 200), dtype=np.uint8)
+        grass[:, :, 0] = 35
+        grass[:, :, 2] = 35
+        cliff = grass.copy()
+        cliff[100:145, 50:150, :3] = (240, 230, 220)
+        grabs = [0]
+        retreats = []
+
+        class Screen:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def grab(self, rect):
+                grabs[0] += 1
+                # First frame establishes safe grass; subsequent frames show cliff ahead
+                return grass if grabs[0] == 1 else cliff
+
+        def fake_retreat(hwnd, stop, right_button=False, turn_dx=140):
+            retreats.append((hwnd, turn_dx))
+            engine.stop()
+            return True
+
+        with patch('slime_assistant.engine.win.Input') as driver, \
+             patch('slime_assistant.engine.win.available', return_value=True), \
+             patch('slime_assistant.engine.win.activate', return_value=True), \
+             patch('slime_assistant.engine.win.current_window', return_value=101), \
+             patch('slime_assistant.engine.win.foreground', return_value=True), \
+             patch('slime_assistant.engine.win.capture_problem', return_value=None), \
+             patch('slime_assistant.engine.win.key_down', return_value=False), \
+             patch('slime_assistant.engine.win.client_rect', side_effect=lambda hwnd: rects[hwnd]), \
+             patch('slime_assistant.engine.Detector') as detector, \
+             patch('slime_assistant.engine.mss.mss', return_value=Screen()):
+            driver.return_value.retreat_cliff.side_effect = fake_retreat
+            # Far slime ahead -> normally walks, but cliff guard must block walk and retreat instead!
+            detector.return_value.detect.return_value = [Detection(94, 55, 12, 10, .99, 'slime')]
+            engine._run()
+            self.assertEqual([(101, 140)], retreats)
+            # On frame 1 of grass it might walk once or wait; once cliff appears it must retreat without falling!
+            self.assertTrue(len(retreats) == 1)
 
 
 if __name__ == '__main__':
