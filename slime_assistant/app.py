@@ -156,6 +156,7 @@ class App:
         self.cliff_threshold = tk.DoubleVar(value=.58)
         self.ground_roi = DEFAULT_GROUND_ROI
         self.auto_attack = tk.BooleanVar(value=True)
+        self.pre_z_clicks = tk.IntVar(value=2)
         self.z_counts = {}
         self.status = tk.StringVar(value='정지 — 창 선택 → 기준 이미지 등록 → 감지 전용으로 확인')
         self.detail = tk.StringVar(value='슬라임 종류마다 근거리·중거리 이미지를 여러 장 등록하면 인식에 도움이 됩니다.')
@@ -214,6 +215,8 @@ class App:
         row.pack(fill='x', pady=(6, 0))
         ttk.Checkbutton(row, text='Z 스킬 자동 사용 (미검증)', variable=self.use_z_skill).pack(side='left')
         ttk.Checkbutton(row, text='근접 평타 섞기', variable=self.auto_attack).pack(side='left', padx=(6, 0))
+        ttk.Label(row, text='Z전 클릭').pack(side='left', padx=(6, 2))
+        ttk.Spinbox(row, textvariable=self.pre_z_clicks, from_=0, to=5, increment=1, width=3).pack(side='left')
         for title, variable, start, end, increment in [
             ('Z 쿨(초)', self.z_cooldown, 1.0, 30.0, .5), ('Z 높이비', self.z_range, .02, .4, .01)]:
             ttk.Label(row, text=title).pack(side='left', padx=(8, 3))
@@ -551,6 +554,8 @@ class App:
         self.scan.set(True)
         self.anti_stuck.set(True)
         self.cliff_guard.set(True)
+        self.auto_attack.set(True)
+        self.pre_z_clicks.set(2)
         self.save_settings()
         self.log('8~9창 Z 고속 프리셋 적용 완료 (실게임 미검증 임시값 — Z 아이콘 영역·낭떠러지 민감도·전환 대기를 게임에서 보정하세요).')
         self.status.set('8~9창 Z 고속 프리셋 적용됨 — 먼저 감지 전용으로 인식 속도를 확인하세요')
@@ -568,6 +573,7 @@ class App:
                                      self.walk_seconds, self.z_ui_threshold, self.cliff_threshold)
         )
         confirm_frames = int(self.confirm_frames.get())
+        pre_z_clicks = int(self.pre_z_clicks.get())
         z_ui_mode = self.z_ui_mode()
         if z_ui_mode != 'off' and self.z_ui_roi is None:
             raise ValueError('Z UI 감지를 쓰려면 먼저 [Z 아이콘 지정]으로 Z 버튼 위치를 지정하세요.')
@@ -576,7 +582,8 @@ class App:
                 and .5 <= z_cooldown <= 30.0 and .02 <= z_range <= .4
                 and .0 <= focus_delay <= .5 and .15 <= turn_budget <= 2.5
                 and .05 <= walk_seconds <= .8 and 1 <= confirm_frames <= 5
-                and .10 <= z_ui_threshold <= .95 and .25 <= cliff_threshold <= .90):
+                and .10 <= z_ui_threshold <= .95 and .25 <= cliff_threshold <= .90
+                and 0 <= pre_z_clicks <= 5):
             raise ValueError('설정값이 허용 범위를 벗어났습니다.')
         return Options(targets, tuple(self.templates), self.roi, threshold,
                        self.mode.get().startswith('사냥'), poll_interval, self.approach.get(), self.scan.get(),
@@ -589,7 +596,7 @@ class App:
                        z_ui_mode=z_ui_mode, z_ui_threshold=z_ui_threshold,
                        anti_stuck=self.anti_stuck.get(), cliff_guard=self.cliff_guard.get(),
                        ground_roi=self.ground_roi, cliff_threshold=cliff_threshold,
-                       auto_attack=self.auto_attack.get())
+                       auto_attack=self.auto_attack.get(), pre_z_clicks=pre_z_clicks)
 
     def toggle(self):
         if self.running:
@@ -683,7 +690,7 @@ class App:
                 'z_ui_mode': self.z_ui_mode(), 'z_ui_threshold': float(self.z_ui_threshold.get()),
                 'anti_stuck': self.anti_stuck.get(), 'cliff_guard': self.cliff_guard.get(),
                 'cliff_threshold': float(self.cliff_threshold.get()), 'ground_roi': list(self.ground_roi),
-                'auto_attack': self.auto_attack.get()}
+                'auto_attack': self.auto_attack.get(), 'pre_z_clicks': int(self.pre_z_clicks.get())}
 
     def save_settings(self):
         try:
@@ -720,6 +727,8 @@ class App:
                     variable.set(value)
             if isinstance(data.get('confirm_frames'), int) and 1 <= data['confirm_frames'] <= 5:
                 self.confirm_frames.set(data['confirm_frames'])
+            if isinstance(data.get('pre_z_clicks'), int) and 0 <= data['pre_z_clicks'] <= 5:
+                self.pre_z_clicks.set(data['pre_z_clicks'])
             for key, variable in [('chase_enabled', self.approach), ('auto_recover', self.auto_recover),
                                   ('scan', self.scan), ('minimize_monitor', self.minimize_monitor),
                                   ('use_z_skill', self.use_z_skill), ('fast_pipeline', self.fast_pipeline),

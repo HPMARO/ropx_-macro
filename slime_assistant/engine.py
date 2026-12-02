@@ -49,6 +49,8 @@ class Options:
     ground_roi: tuple = DEFAULT_GROUND_ROI
     cliff_threshold: float = .58
     auto_attack: bool = True  # True: mix melee sword clicks while Z cools; False: Z-only (no clicks)
+    pre_z_clicks: int = 0  # Sword clicks right before casting Z (GUI default 2: clear near slime so Z pulls far slime)
+    pre_z_click_gap: float = .12
 
 
 class ObservationError(RuntimeError):
@@ -252,13 +254,23 @@ class Engine:
         o = self.options
         kind = action[0]
         if kind == 'z_skill':
+            for _ in range(max(0, o.pre_z_clicks)):
+                if self.interrupted() or not win.foreground(window.hwnd):
+                    return kind
+                if driver.attack(window.hwnd):
+                    counts[window.hwnd] += 1
+                    state['attack_time'] = time.monotonic()
+                if o.pre_z_click_gap > 0 and (self.stop_event.wait(o.pre_z_click_gap) or self.interrupted()):
+                    return kind
+            if self.interrupted() or not win.foreground(window.hwnd):
+                return kind
             aim_cursor = o.z_aim_mode == 'cursor'
             if driver.cast_z(window.hwnd, self.stop_event, target_point=action[1], aim_cursor=aim_cursor):
                 z_counts[window.hwnd] += 1
                 state['z_time'] = time.monotonic()
                 self.z_counts = dict(z_counts)
                 self.events.put(('z_counts', dict(z_counts)))
-            phase = 'Z 스킬'
+            phase = f'검 {o.pre_z_clicks}타+Z' if o.pre_z_clicks > 0 else 'Z 스킬'
         elif kind in ('aim', 'scan'):
             driver.aim(window.hwnd, *action[1:], o.right_aim)
             if kind == 'scan':

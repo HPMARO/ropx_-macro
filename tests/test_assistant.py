@@ -636,6 +636,40 @@ class FastDetectorAndZTests(unittest.TestCase):
             # On frame 1 of grass it might walk once or wait; once cliff appears it must retreat without falling!
             self.assertTrue(len(retreats) == 1)
 
+    def test_pre_z_clicks_swings_twice_before_casting_z(self):
+        events = queue.Queue()
+        engine = Engine(events)
+        window = win.Window(101, 1, 'acc 1')
+        engine.options = Options((window,), (), hunting=True, use_z_skill=True,
+                                 pre_z_clicks=2, pre_z_click_gap=0.)
+        state = {'attack_time': 0., 'z_time': -1e9}
+        counts = {101: 0}
+        z_counts = {101: 0}
+        order = []
+
+        class FakeDriver:
+            def attack(self, hwnd):
+                order.append(('attack', hwnd))
+                return True
+
+            def cast_z(self, hwnd, stop, target_point=None, aim_cursor=False):
+                order.append(('z', hwnd, target_point))
+                return True
+
+        with patch('slime_assistant.engine.win.foreground', return_value=True), \
+             patch('slime_assistant.engine.win.key_down', return_value=False):
+            engine._execute_action(window, state, ('z_skill', (100, 80)), FakeDriver(), counts, z_counts)
+            self.assertEqual([('attack', 101), ('attack', 101), ('z', 101, (100, 80))], order)
+            self.assertEqual(2, counts[101])
+            self.assertEqual(1, z_counts[101])
+
+        # Focus loss before Z must abort without casting Z
+        order.clear()
+        with patch('slime_assistant.engine.win.foreground', side_effect=[True, False]), \
+             patch('slime_assistant.engine.win.key_down', return_value=False):
+            engine._execute_action(window, state, ('z_skill', (100, 80)), FakeDriver(), counts, z_counts)
+            self.assertEqual([('attack', 101)], order)
+
 
 if __name__ == '__main__':
     unittest.main()
