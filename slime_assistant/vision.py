@@ -84,6 +84,37 @@ def slice_window(desktop_frame, desktop_rect, window_rect):
     return desktop_frame[y1:y2, x1:x2]
 
 
+def z_ui_active(frame, z_ui_roi, threshold=.55):
+    """Estimate whether the Z skill HUD icon is visually active/lit in z_ui_roi."""
+    if z_ui_roi is None:
+        return False, 0.0
+    patch, _ = normalized_roi(frame, z_ui_roi)
+    if patch.size == 0:
+        return False, 0.0
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    v = hsv[:, :, 2]
+    v_mean = float(v.mean()) / 255.0
+    v_top = float(np.percentile(v, 85)) / 255.0
+    score = 0.65 * v_top + 0.35 * v_mean
+    return score >= threshold, score
+
+
+def motion_snapshot(frame, roi):
+    """Tiny downscaled grayscale ROI snapshot for ultra-fast stuck detection."""
+    crop, _ = normalized_roi(frame, roi)
+    if crop.size == 0:
+        return None
+    small = cv2.resize(crop, (96, 54), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+
+def frame_motion(prev_snap, curr_snap):
+    """Mean absolute pixel difference (0..255) between two motion snapshots."""
+    if prev_snap is None or curr_snap is None or prev_snap.shape != curr_snap.shape:
+        return 255.0
+    return float(cv2.absdiff(prev_snap, curr_snap).mean())
+
+
 class Detector:
     """Multi-scale template matching and fast HSV color-blob detection; no game API access."""
 
@@ -216,11 +247,17 @@ class Tracker:
         return target, self.hits
 
 
-def preview(frame, detections, target, roi):
+def preview(frame, detections, target, roi, z_ui_roi=None, z_lit=False):
     canvas = frame.copy()
     h, w = frame.shape[:2]
     x1, y1, x2, y2 = (round(roi[i] * (w if i % 2 == 0 else h)) for i in range(4))
     cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 180, 30), 2)
+    if z_ui_roi is not None:
+        zx1, zy1, zx2, zy2 = (round(z_ui_roi[i] * (w if i % 2 == 0 else h)) for i in range(4))
+        z_color = (40, 255, 120) if z_lit else (140, 140, 140)
+        cv2.rectangle(canvas, (zx1, zy1), (zx2, zy2), z_color, 2)
+        cv2.putText(canvas, 'Z:ON' if z_lit else 'Z:OFF', (zx1, max(14, zy1 - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .45, z_color, 1)
     for d in detections:
         color = (0, 240, 255) if d is target else (40, 220, 60)
         cv2.rectangle(canvas, (d.x, d.y), (d.x + d.w, d.y + d.h), color, 2)

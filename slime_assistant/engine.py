@@ -8,7 +8,7 @@ import time
 import mss
 import numpy as np
 
-from .vision import Detector, Tracker, preview, dashboard, slice_window
+from .vision import Detector, Tracker, preview, dashboard, slice_window, z_ui_active, motion_snapshot, frame_motion
 from . import windows as win
 
 
@@ -38,6 +38,10 @@ class Options:
     turn_budget: float = .50
     walk_seconds: float = .10
     detector_mode: str = 'template'  # 'template' | 'fast_template' | 'color_blob'
+    z_ui_roi: tuple | None = None
+    z_ui_mode: str = 'off'  # 'off' | 'ui_only' | 'ui_and_slime'
+    z_ui_threshold: float = .55
+    anti_stuck: bool = False
 
 
 class ObservationError(RuntimeError):
@@ -88,13 +92,26 @@ class Engine:
 
     def action_for(self, target, hits, shape, state, now):
         o = self.options
+        if o.anti_stuck and state.get('stuck_count', 0) >= 2:
+            return ('evade', state.get('evade_dir', 1))
+        use_z_ui = o.use_z_skill and o.z_ui_roi is not None and o.z_ui_mode != 'off'
+        z_lit = bool(state.get('z_ui_lit', False))
+        # 'ui_only': fire Z immediately whenever the game's Z HUD icon activates (even if trees obscure slime)
+        if use_z_ui and o.z_ui_mode == 'ui_only' and self.z_ready(state, now) and z_lit:
+            return ('z_skill', target.center if target else None)
         if target and hits >= o.confirm_frames:
             h, w = shape[:2]
             tx, ty = target.center
             ex, ey = tx - w / 2, ty - h / 2
             aligned = abs(ex) <= w * .07 and abs(ey) <= h * .12
             size_ratio = target.h / max(1, h)
-            if self.z_ready(state, now) and size_ratio >= o.z_range_ratio:
+            z_allowed = False
+            if use_z_ui:
+                if o.z_ui_mode == 'ui_and_slime':
+                    z_allowed = self.z_ready(state, now) and z_lit and size_ratio >= o.z_range_ratio
+            else:
+                z_allowed = self.z_ready(state, now) and size_ratio >= o.z_range_ratio
+            if z_allowed:
                 if o.z_aim_mode in ('cursor', 'auto') or aligned:
                     return ('z_skill', target.center)
                 return ('aim', max(-45, min(45, round(ex * o.camera_gain))),
@@ -120,6 +137,8 @@ class Engine:
             return (0, z_time, last_turn)
         if kind == 'attack':
             return (1, state['attack_time'], last_turn)
+        if kind == 'evade':
+            return (2, last_turn, 0.)
         if kind in ('aim', 'walk'):
             if self.z_ready(state, now):
                 return (2, last_turn, z_time)
@@ -133,6 +152,23 @@ class Engine:
             state['tracker'].reset()
             state['shape'] = frame.shape
         matches = detector.detect(frame, o.roi, o.threshold)
+        if o.z_ui_roi is not None and o.z_ui_mode != 'off':
+            lit, score = z_ui_active(frame, o.z_ui_roi, o.z_ui_threshold)
+            state['z_ui_lit'] = lit
+            state['z_ui_score'] = score
+        else:
+            state['z_ui_lit'] = False
+            state['z_ui_score'] = 0.0
+        if o.anti_stuck:
+            snap = motion_snapshot(frame, o.roi)
+            prev_walk_snap = state.get('walk_snap')
+            if prev_walk_snap is not None:
+                state['walk_snap'] = None
+                if frame_motion(prev_walk_snap, snap) < 3.5:
+                    state['stuck_count'] = state.get('stuck_count', 0) + 1
+                else:
+                    state['stuck_count'] = 0
+            state['curr_snap'] = snap
         if (not win.available(window.hwnd, window.pid) or win.client_rect(window.hwnd) != rect
                 or win.capture_problem(window.hwnd, o.roi)):
             raise ObservationError('관측 중 창이 가려지거나 위치가 바뀌었습니다.')
@@ -201,7 +237,16 @@ class Engine:
                 state['tracker'].reset()
                 state['scan_time'] = time.monotonic()
             phase = '방향 조정' if kind == 'aim' else '회전 탐색'
+        elif kind == 'evade':
+            driver.evade_stuck(window.hwnd, self.stop_event, direction=action[1], right_button=o.right_aim)
+            state['evade_dir'] = -state.get('evade_dir', 1)
+            state['stuck_count'] = 0
+            state['walk_snap'] = None
+            state['tracker'].reset()
+            phase = '막힘 회피'
         elif kind == 'walk':
+            if o.anti_stuck and state.get('curr_snap') is not None:
+                state['walk_snap'] = state['curr_snap']
             step = o.walk_seconds if walk_seconds is None else walk_seconds
             driver.walk_pulse(window.hwnd, self.stop_event, seconds=step)
             phase = '몹에게 접근'
@@ -276,8 +321,8 @@ class Engine:
                 if observation is None:
                     return live, expected_focus
                 frame, matches, target, hits = observation
-                pictures[window.hwnd] = preview(frame, matches, target, o.roi)
-                z_tag = ' | Z준비' if self.z_ready(state, time.monotonic()) else ''
+                pictures[window.hwnd] = preview(frame, matches, target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False))
+                z_tag = ' | Z:ON' if state.get('z_ui_lit') else (' | Z준비' if self.z_ready(state, time.monotonic()) else '')
                 labels[window.hwnd] = f'{len(matches)} found / {hits}c{z_tag}'
                 self.events.put(('monitor', (window, f'감지 {len(matches)} / 확인 {hits}회{z_tag}')))
                 now = time.monotonic()
@@ -337,7 +382,7 @@ class Engine:
                     if fresh is None or self.interrupted():
                         break
                     fresh_frame, fresh_matches, fresh_target, confirmations = fresh
-                    pictures[window.hwnd] = preview(fresh_frame, fresh_matches, fresh_target, o.roi)
+                    pictures[window.hwnd] = preview(fresh_frame, fresh_matches, fresh_target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False))
                     action = self.action_for(fresh_target, confirmations, fresh_frame.shape, state, time.monotonic())
                     if not win.foreground(window.hwnd):
                         raise ObservationError('입력 전 포커스 변경: 재확인 예정')
@@ -346,8 +391,8 @@ class Engine:
                     remaining = turn_deadline - time.monotonic()
                     step_walk = min(o.walk_seconds, max(.05, remaining)) if action[0] == 'walk' else None
                     kind = self._execute_action(window, state, action, driver, counts, z_counts, walk_seconds=step_walk)
-                    # Instant-yield actions: Z one-shot, melee tap, or scan step finish immediately.
-                    if kind in ('z_skill', 'attack', 'scan') or time.monotonic() >= turn_deadline:
+                    # Instant-yield actions: Z one-shot, melee tap, scan step, or stuck evade finish immediately.
+                    if kind in ('z_skill', 'attack', 'scan', 'evade') or time.monotonic() >= turn_deadline:
                         break
                 state['failures'] = 0
                 state['retry_at'] = 0.
@@ -365,7 +410,10 @@ class Engine:
         states = {w.hwnd: {'tracker': Tracker(), 'seen': time.monotonic(),
                           'observed': 0., 'attack_time': 0., 'z_time': -1e9,
                           'scan_time': 0., 'last_turn': 0., 'shape': None,
-                          'retry_at': 0., 'failures': 0} for w in o.targets}
+                          'retry_at': 0., 'failures': 0,
+                          'z_ui_lit': False, 'z_ui_score': 0.0,
+                          'curr_snap': None, 'walk_snap': None,
+                          'stuck_count': 0, 'evade_dir': 1} for w in o.targets}
         counts = {w.hwnd: 0 for w in o.targets}
         z_counts = {w.hwnd: 0 for w in o.targets}
         self.z_counts = dict(z_counts)
@@ -428,7 +476,7 @@ class Engine:
                                 if observation is None or self.interrupted():
                                     break
                                 frame, matches, target, hits = observation
-                                pictures[window.hwnd] = preview(frame, matches, target, o.roi)
+                                pictures[window.hwnd] = preview(frame, matches, target, o.roi, o.z_ui_roi, state.get('z_ui_lit', False))
                                 labels[window.hwnd] = f'{len(matches)} found / {hits} confirmations'
                                 self.events.put(('monitor', (window, f'감지 {len(matches)} / 확인 {hits}회')))
                                 action = self.action_for(target, hits, frame.shape, state, time.monotonic())

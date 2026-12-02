@@ -7,7 +7,9 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from slime_assistant.vision import Template, Detector, Detection, Tracker, slice_window
+from slime_assistant.vision import (
+    Template, Detector, Detection, Tracker, slice_window, z_ui_active, motion_snapshot, frame_motion
+)
 from slime_assistant.engine import Engine, Options
 from slime_assistant import windows as win
 
@@ -451,6 +453,97 @@ class FastDetectorAndZTests(unittest.TestCase):
             driver.return_value.walk_pulse.assert_not_called()
             driver.return_value.attack.assert_not_called()
             driver.return_value.release.assert_called()
+
+    def test_z_ui_active_and_frame_motion(self):
+        dark = np.full((200, 300, 3), 35, np.uint8)
+        lit = dark.copy()
+        lit[150:190, 240:285] = (60, 230, 240)
+        z_roi = (240 / 300, 150 / 200, 285 / 300, 190 / 200)
+        self.assertFalse(z_ui_active(dark, z_roi, .55)[0])
+        self.assertTrue(z_ui_active(lit, z_roi, .55)[0])
+
+        snap_a = motion_snapshot(dark, (.1, .1, .9, .9))
+        snap_b = motion_snapshot(dark.copy(), (.1, .1, .9, .9))
+        moved = np.full((200, 300, 3), 180, np.uint8)
+        snap_c = motion_snapshot(moved, (.1, .1, .9, .9))
+        self.assertLess(frame_motion(snap_a, snap_b), .1)
+        self.assertGreater(frame_motion(snap_a, snap_c), 50.0)
+
+    def test_evade_stuck_requires_foreground_and_releases_keys(self):
+        driver = win.Input()
+        with patch.object(win, 'foreground', return_value=False), \
+             patch.object(driver, '_key') as key:
+            self.assertFalse(driver.evade_stuck(123, threading.Event()))
+            key.assert_not_called()
+
+        with patch.object(win, 'foreground', return_value=True), \
+             patch.object(win, 'key_down', return_value=False), \
+             patch.object(driver, 'aim', return_value=True) as aim, \
+             patch.object(driver, '_key') as key:
+            self.assertTrue(driver.evade_stuck(123, threading.Event(), direction=-1, strafe_seconds=.05))
+            vks = [c.args for c in key.call_args_list]
+            self.assertEqual([(0x20,), (0x20, True), (0x41,), (0x41, True)], vks)
+            self.assertEqual(set(), driver.held)
+            aim.assert_called_once_with(123, -28, 0, False)
+
+    def test_z_ui_modes_walk_until_active_and_fire_immediately(self):
+        engine = Engine(queue.Queue())
+        z_roi = (.8, .8, .95, .95)
+        mid = Detection(67, 44, 16, 12, .99, 'slime')
+        state = {'seen': 10, 'attack_time': 0., 'z_time': -1e9, 'scan_time': 0., 'z_ui_lit': False}
+
+        # ui_only: when Z UI is OFF, keep walking even if slime size >= z_range_ratio
+        engine.options = Options((), (), hunting=True, use_z_skill=True, z_range_ratio=.08,
+                                 near_ratio=.20, confirm_frames=2, z_ui_roi=z_roi, z_ui_mode='ui_only')
+        self.assertEqual(('walk',), engine.action_for(mid, 2, (100, 150, 3), state, 10))
+        # When Z UI turns ON, fire Z immediately even if tree hides the slime (target=None)
+        state['z_ui_lit'] = True
+        self.assertEqual(('z_skill', None), engine.action_for(None, 0, (100, 150, 3), state, 10))
+
+        # ui_and_slime: requires both Z UI ON and confirmed slime
+        engine.options = Options((), (), hunting=True, use_z_skill=True, z_range_ratio=.08,
+                                 near_ratio=.20, confirm_frames=2, z_ui_roi=z_roi, z_ui_mode='ui_and_slime')
+        self.assertIsNone(engine.action_for(None, 0, (100, 150, 3), state, 10))
+        self.assertEqual('z_skill', engine.action_for(mid, 2, (100, 150, 3), state, 10)[0])
+
+    def test_anti_stuck_triggers_evade_on_static_walk_frames(self):
+        events = queue.Queue()
+        engine = Engine(events)
+        windows = (win.Window(101, 1, 'acc 1'),)
+        rects = {101: {'left': 0, 'top': 0, 'width': 200, 'height': 150}}
+        engine.options = Options(windows, (), hunting=True, poll_interval=.01,
+                                 fast_pipeline=True, focus_delay=0., confirm_frames=1,
+                                 turn_budget=.25, walk_seconds=.05, near_ratio=.25,
+                                 anti_stuck=True, auto_recover=True)
+        current = [101]
+        evades = []
+
+        class Screen:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def grab(self, rect):
+                return np.full((rect['height'], rect['width'], 4), 80, np.uint8)
+
+        def fake_evade(hwnd, stop, direction=1, right_button=False):
+            evades.append((hwnd, direction))
+            engine.stop()
+            return True
+
+        with patch('slime_assistant.engine.win.Input') as driver, \
+             patch('slime_assistant.engine.win.available', return_value=True), \
+             patch('slime_assistant.engine.win.activate', return_value=True), \
+             patch('slime_assistant.engine.win.current_window', side_effect=lambda: current[0]), \
+             patch('slime_assistant.engine.win.foreground', return_value=True), \
+             patch('slime_assistant.engine.win.capture_problem', return_value=None), \
+             patch('slime_assistant.engine.win.key_down', return_value=False), \
+             patch('slime_assistant.engine.win.client_rect', side_effect=lambda hwnd: rects[hwnd]), \
+             patch('slime_assistant.engine.Detector') as detector, \
+             patch('slime_assistant.engine.mss.mss', return_value=Screen()):
+            driver.return_value.evade_stuck.side_effect = fake_evade
+            # Always sees far slime -> walks repeatedly -> identical frames -> triggers evade!
+            detector.return_value.detect.return_value = [Detection(94, 70, 12, 10, .99, 'slime')]
+            engine._run()
+            self.assertEqual([(101, 1)], evades)
 
 
 if __name__ == '__main__':

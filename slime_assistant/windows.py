@@ -334,3 +334,40 @@ class Input:
             self._key(0x5A, True)
             self.held.discard(0x5A)
         return True
+
+    def evade_stuck(self, hwnd, stop, direction=1, right_button=False, strafe_seconds=.22):
+        """Short jump + left/right strafe + slight turn to escape tree/obstacle stalls."""
+        if not foreground(hwnd) or key_down(0x78) or (stop is not None and stop.is_set()):
+            return False
+        strafe_vk = 0x44 if direction >= 0 else 0x41  # D or A
+        # Brief jump tap
+        self._key(0x20)
+        self.held.add(0x20)
+        try:
+            if stop is not None:
+                stop.wait(.03)
+            else:
+                time.sleep(.03)
+        finally:
+            self._key(0x20, True)
+            self.held.discard(0x20)
+        if not foreground(hwnd) or key_down(0x78) or (stop is not None and stop.is_set()):
+            return False
+        # Short strafe to clear tree trunk
+        self._key(strafe_vk)
+        self.held.add(strafe_vk)
+        try:
+            deadline = time.monotonic() + max(.05, strafe_seconds)
+            while time.monotonic() < deadline:
+                if key_down(0x78) or not foreground(hwnd):
+                    break
+                if stop is not None and stop.wait(.01):
+                    break
+                if stop is None:
+                    time.sleep(.01)
+        finally:
+            self._key(strafe_vk, True)
+            self.held.discard(strafe_vk)
+        if foreground(hwnd) and not key_down(0x78) and (stop is None or not stop.is_set()):
+            self.aim(hwnd, 28 * (1 if direction >= 0 else -1), 0, right_button)
+        return True
